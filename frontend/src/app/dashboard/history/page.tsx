@@ -153,14 +153,77 @@ export default function HistoryPage() {
   const handleTabChange = (tab: "history" | "trash") => {
     setActiveTab(tab);
     setPage(1);
+    if (tab === "trash") {
+      const cachedTrash = getLocalTrash();
+      if (cachedTrash.length > 0) {
+        setJobs(
+          cachedTrash.map((c) => ({
+            id: c.job_id,
+            job_id: c.job_id,
+            status: "trashed",
+            is_trashed: true,
+            created_at:
+              typeof c.created_at === "number"
+                ? new Date(c.created_at).toISOString()
+                : String(c.created_at || Date.now()),
+            total_files: c.total_files || 1,
+            total_labels_generated: c.total_labels || 0,
+            courier_breakdown: [],
+            main_skus: [],
+            downloads: {
+              thermal_pdf: `/api/v1/labels/jobs/${c.job_id}/download/pdf`,
+              picklist_csv: `/api/v1/labels/jobs/${c.job_id}/download/picklist`,
+              report_json: `/api/v1/labels/jobs/${c.job_id}/download/report`,
+            },
+            formatted_filename: c.filename,
+            marketplace: c.marketplace || "Meesho",
+          }))
+        );
+        setTotal(cachedTrash.length);
+      } else {
+        setJobs([]);
+        setTotal(0);
+      }
+    } else {
+      const cachedActive = getLocalProcessingHistory();
+      if (cachedActive.length > 0) {
+        setJobs(
+          cachedActive.map((c) => ({
+            id: c.job_id,
+            job_id: c.job_id,
+            status: "completed",
+            is_trashed: false,
+            created_at:
+              typeof c.created_at === "number"
+                ? new Date(c.created_at).toISOString()
+                : String(c.created_at || Date.now()),
+            total_files: c.total_files || 1,
+            total_labels_generated: c.total_labels || 0,
+            courier_breakdown: [],
+            main_skus: [],
+            downloads: {
+              thermal_pdf: `/api/v1/labels/jobs/${c.job_id}/download/pdf`,
+              picklist_csv: `/api/v1/labels/jobs/${c.job_id}/download/picklist`,
+              report_json: `/api/v1/labels/jobs/${c.job_id}/download/report`,
+            },
+            formatted_filename: c.filename,
+            marketplace: c.marketplace || "Meesho",
+          }))
+        );
+        setTotal(cachedActive.length);
+      } else {
+        setJobs([]);
+        setTotal(0);
+      }
+    }
   };
 
   // Move a single job to Trash (Soft delete) - Instant (<10ms) Optimistic UI
   const handleMoveToTrash = async (jobId: string) => {
-    const jobToTrash = jobs.find((j) => j.job_id === jobId);
+    const jobToTrash = jobs.find((j) => (j.job_id || j.id) === jobId);
 
     // 1. Instant optimistic update: Remove from view immediately!
-    setJobs((prev) => prev.filter((j) => j.job_id !== jobId));
+    setJobs((prev) => prev.filter((j) => (j.job_id || j.id) !== jobId));
     setTotal((prev) => Math.max(0, prev - 1));
     setActiveCount((prev) => Math.max(0, prev - 1));
     setTrashCount((prev) => prev + 1);
@@ -178,7 +241,6 @@ export default function HistoryPage() {
     try {
       await apiTrashJob(jobId);
     } catch (err: unknown) {
-      // Rollback if background sync fails
       if (jobToTrash) {
         setJobs((prev) => [jobToTrash, ...prev]);
         setTotal((prev) => prev + 1);
@@ -186,16 +248,17 @@ export default function HistoryPage() {
         setTrashCount((prev) => Math.max(0, prev - 1));
         restoreLocalItemFromTrash(jobId);
       }
-      alert(err instanceof Error ? err.message : "Failed to move batch to Trash.");
+      console.warn("apiTrashJob warning:", err);
     }
+    loadHistory(activeTab, page, true);
   };
 
   // Restore a job from Trash back to active history - Instant (<10ms) Optimistic UI
   const handleRestore = async (jobId: string) => {
-    const jobToRestore = jobs.find((j) => j.job_id === jobId);
+    const jobToRestore = jobs.find((j) => (j.job_id || j.id) === jobId);
 
     // 1. Instant optimistic update
-    setJobs((prev) => prev.filter((j) => j.job_id !== jobId));
+    setJobs((prev) => prev.filter((j) => (j.job_id || j.id) !== jobId));
     setTotal((prev) => Math.max(0, prev - 1));
     setTrashCount((prev) => Math.max(0, prev - 1));
     setActiveCount((prev) => prev + 1);
@@ -216,8 +279,9 @@ export default function HistoryPage() {
         setActiveCount((prev) => Math.max(0, prev - 1));
         moveLocalItemToTrash(jobId);
       }
-      alert(err instanceof Error ? err.message : "Failed to restore batch.");
+      console.warn("apiRestoreJob warning:", err);
     }
+    loadHistory(activeTab, page, true);
   };
 
   // Permanently delete single job from Trash - Instant (<10ms) Optimistic UI
@@ -227,7 +291,7 @@ export default function HistoryPage() {
     setPermanentDeleteCandidate(null);
 
     // 1. Instant optimistic update
-    setJobs((prev) => prev.filter((j) => j.job_id !== jobId));
+    setJobs((prev) => prev.filter((j) => (j.job_id || j.id) !== jobId));
     setTotal((prev) => Math.max(0, prev - 1));
     if (activeTab === "trash") {
       setTrashCount((prev) => Math.max(0, prev - 1));
@@ -244,8 +308,9 @@ export default function HistoryPage() {
     try {
       await apiDeleteJobPermanently(jobId);
     } catch (err: unknown) {
-      console.warn("apiDeleteJobPermanently background sync failed:", err);
+      console.warn("apiDeleteJobPermanently background sync warning:", err);
     }
+    loadHistory(activeTab, page, true);
   };
 
   // Move All Active batches to Trash (Clear All) - Instant Optimistic UI
@@ -267,9 +332,9 @@ export default function HistoryPage() {
     try {
       await apiClearAllJobs();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : "Failed to clear all batches.");
-      loadHistory(activeTab, page);
+      console.warn("apiClearAllJobs warning:", err);
     }
+    loadHistory(activeTab, page, true);
   };
 
   // Empty Trash (Permanently delete all trashed batches) - Instant Optimistic UI
@@ -289,9 +354,9 @@ export default function HistoryPage() {
     try {
       await apiEmptyTrash();
     } catch (err: unknown) {
-      alert(err instanceof Error ? err.message : "Failed to empty trash.");
-      loadHistory(activeTab, page);
+      console.warn("apiEmptyTrash background notice:", err);
     }
+    loadHistory(activeTab, page, true);
   };
 
   const handleViewJob = (job: JobHistoryItem) => {
@@ -658,7 +723,7 @@ export default function HistoryPage() {
                               {/* 4. Move to Trash Button */}
                               <button
                                 type="button"
-                                onClick={() => handleMoveToTrash(job.job_id)}
+                                onClick={() => handleMoveToTrash(job.job_id || job.id)}
                                 disabled={isActionLoading}
                                 className="inline-flex items-center justify-center p-1.5 rounded-lg bg-slate-100 dark:bg-navy-800 hover:bg-rose-50 dark:hover:bg-rose-500/20 text-slate-400 hover:text-rose-600 dark:hover:text-rose-400 border border-slate-200 dark:border-navy-700 hover:border-rose-300 dark:hover:border-rose-500/40 text-xs font-semibold transition-all disabled:opacity-50 shadow-sm"
                                 title="Move batch to Trash"
@@ -679,7 +744,7 @@ export default function HistoryPage() {
                               {/* Restore Button */}
                               <button
                                 type="button"
-                                onClick={() => handleRestore(job.job_id)}
+                                onClick={() => handleRestore(job.job_id || job.id)}
                                 disabled={isActionLoading}
                                 className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 hover:bg-emerald-100 dark:hover:bg-emerald-500/25 border border-emerald-300 dark:border-emerald-500/40 font-bold text-xs transition-all shadow-sm disabled:opacity-50"
                                 title="Restore batch to Active History"
@@ -696,7 +761,7 @@ export default function HistoryPage() {
                               {/* Delete Permanently Button */}
                               <button
                                 type="button"
-                                onClick={() => setPermanentDeleteCandidate(job.job_id)}
+                                onClick={() => setPermanentDeleteCandidate(job.job_id || job.id)}
                                 disabled={isActionLoading}
                                 className="inline-flex items-center space-x-1.5 px-2.5 py-1.5 rounded-lg bg-rose-50 dark:bg-rose-500/15 text-rose-600 dark:text-rose-400 hover:bg-rose-100 dark:hover:bg-rose-500/25 border border-rose-300 dark:border-rose-500/40 font-bold text-xs transition-all shadow-sm disabled:opacity-50"
                                 title="Permanently delete batch forever"

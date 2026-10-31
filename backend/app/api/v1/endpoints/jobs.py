@@ -33,6 +33,17 @@ router = APIRouter()
 settings = get_settings()
 
 
+def _get_user_clauses(user_id: str) -> List[Dict[str, Any]]:
+    """Return resilient query clauses matching both string and ObjectId user_id representations."""
+    clauses: List[Dict[str, Any]] = [{"user_id": str(user_id)}]
+    try:
+        if ObjectId.is_valid(user_id):
+            clauses.append({"user_id": ObjectId(user_id)})
+    except Exception:
+        pass
+    return clauses
+
+
 def _find_storage_jobs_dir() -> Optional[Path]:
     """Find base jobs storage directory across possible working directories."""
     candidates = [
@@ -98,7 +109,7 @@ def _mark_job_trashed_on_disk(job_id: str, is_trashed: bool) -> None:
 
 
 def _robust_remove_job_dir(job_id: str) -> None:
-    """Robustly delete job directory on Windows avoiding lock or permission errors."""
+    """Robustly delete job directory on Windows and Linux avoiding lock or permission errors."""
     import os
     import stat
 
@@ -119,6 +130,16 @@ def _robust_remove_job_dir(job_id: str) -> None:
         seen.add(resolved)
 
         if jdir.exists() and jdir.is_dir():
+            # 1. Immediately unlink key report and trash markers and write tombstone!
+            try:
+                (jdir / "trashed.txt").unlink(missing_ok=True)
+                (jdir / "processing_report.json").unlink(missing_ok=True)
+                (jdir / "candidate_labels.json").unlink(missing_ok=True)
+                (jdir / "formatted_name.txt").unlink(missing_ok=True)
+                (jdir / "deleted_permanently.txt").write_text("deleted", encoding="utf-8")
+            except Exception:
+                pass
+
             def on_rm_error(func, path, exc_info):
                 try:
                     os.chmod(path, stat.S_IWRITE)
@@ -142,7 +163,6 @@ def _robust_remove_job_dir(job_id: str) -> None:
                                 shutil.rmtree(item, ignore_errors=True)
                         except Exception:
                             pass
-                    (jdir / "deleted_permanently.txt").write_text("deleted", encoding="utf-8")
                 except Exception:
                     pass
 
@@ -156,21 +176,23 @@ async def get_job_history(
     page: int = Query(default=1, ge=1),
     size: int = Query(default=20, ge=1, le=100),
     trash: bool = Query(default=False, description="Filter to trashed batches if True"),
-    current_user: dict = Depends(get_current_user),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
 ):
     """Retrieve paginated processing history for current user."""
     db = get_db()
-    user_id = str(current_user["_id"])
-    active_query = {"user_id": user_id, "is_trashed": {"$ne": True}}
-    trash_query = {"user_id": user_id, "is_trashed": True}
-    query = trash_query if trash else active_query
+    user_id = str(current_user["_id"]) if current_user else None
 
     items = []
     total = 0
     active_count = 0
     trash_count = 0
 
-    if db is not None:
+    if db is not None and user_id:
+        user_clauses = _get_user_clauses(user_id)
+        active_query = {"$and": [{"$or": user_clauses}, {"is_trashed": {"$ne": True}}]}
+        trash_query = {"$and": [{"$or": user_clauses}, {"is_trashed": True}]}
+        query = trash_query if trash else active_query
+
         try:
             import asyncio
             active_count_task = db.processing_jobs.count_documents(active_query)
@@ -209,9 +231,10 @@ async def get_job_history(
                 else:
                     c_at_str = datetime.now(timezone.utc).isoformat()
 
+                jid = doc.get("job_id") or str(doc["_id"])
                 items.append({
                     "id": str(doc["_id"]),
-                    "job_id": doc.get("job_id"),
+                    "job_id": jid,
                     "status": doc.get("status", "completed"),
                     "created_at": c_at_str,
                     "total_files": doc.get("total_files", 0),
@@ -229,8 +252,18 @@ async def get_job_history(
         except Exception as e_db:
             logger.warning("Database query in get_job_history failed: %s", str(e_db))
 
-    # Fast Local Server Disk Fallback: If 0 items returned from DB, scan local storage/jobs
-    if active_count == 0 and trash_count == 0:
+        # Direct database response: never poll generic disk directories when MongoDB is connected!
+        return {
+            "items": items,
+            "total": total,
+            "page": page,
+            "size": size,
+            "active_count": active_count,
+            "trash_count": trash_count,
+        }
+
+    # Fast Local Server Disk Fallback: ONLY when db is None (offline standalone development)
+    if db is None:
         storage_jobs_dir = _find_storage_jobs_dir()
         if storage_jobs_dir and storage_jobs_dir.exists():
             disk_active_items = []
@@ -960,22 +993,27 @@ async def clear_all_jobs(
     description="Permanently deletes all trashed jobs from database, Master Sheet, and disk.",
 )
 async def empty_trash(
-    current_user: dict = Depends(get_current_user),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
 ):
     """Permanently delete all jobs currently in trash."""
     db = get_db()
-    user_id = str(current_user["_id"])
+    user_id = str(current_user["_id"]) if current_user else None
     deleted_count = 0
     trashed_job_ids = []
 
     if db is not None:
         try:
-            cursor = db.processing_jobs.find({"user_id": user_id, "is_trashed": True})
+            filter_query: Dict[str, Any] = {"is_trashed": True}
+            if user_id:
+                user_clauses = _get_user_clauses(user_id)
+                filter_query = {"$and": [{"$or": user_clauses}, {"is_trashed": True}]}
+
+            cursor = db.processing_jobs.find(filter_query)
             async for doc in cursor:
-                jid = doc.get("job_id")
+                jid = doc.get("job_id") or str(doc.get("_id"))
                 if jid:
                     trashed_job_ids.append(jid)
-            res = await db.processing_jobs.delete_many({"user_id": user_id, "is_trashed": True})
+            res = await db.processing_jobs.delete_many(filter_query)
             deleted_count = res.deleted_count
         except Exception as e:
             logger.warning("Failed to empty trash in db: %s", str(e))
@@ -991,18 +1029,20 @@ async def empty_trash(
     # Clean up Master Sheet and Disk for each trashed job ID
     from app.services.master_sheet.service import master_sheet_service
     for jid in trashed_job_ids:
-        try:
-            await master_sheet_service.delete_job_labels(user_id=user_id, job_id=jid)
-        except Exception:
-            pass
+        if user_id:
+            try:
+                await master_sheet_service.delete_job_labels(user_id=user_id, job_id=jid)
+            except Exception:
+                pass
         _robust_remove_job_dir(jid)
 
-    try:
-        await master_sheet_service.cleanup_orphaned_labels(user_id=user_id)
-    except Exception:
-        pass
+    if user_id:
+        try:
+            await master_sheet_service.cleanup_orphaned_labels(user_id=user_id)
+        except Exception:
+            pass
 
-    logger.info("User %s emptied trash (%d batches removed)", user_id, len(trashed_job_ids))
+    logger.info("User %s emptied trash (%d batches removed)", user_id or "guest", len(trashed_job_ids))
     return {"message": "Trash emptied successfully.", "deleted_count": len(trashed_job_ids) or deleted_count}
 
 
@@ -1013,20 +1053,31 @@ async def empty_trash(
 )
 async def trash_job(
     job_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
 ):
     """Soft delete a job by moving it to trash."""
     db = get_db()
-    user_id = str(current_user["_id"])
+    user_id = str(current_user["_id"]) if current_user else None
     now_str = datetime.now(timezone.utc).isoformat()
 
     if db is not None:
         try:
+            or_conditions: List[Dict[str, Any]] = [{"job_id": job_id}, {"id": job_id}]
+            try:
+                if ObjectId.is_valid(job_id):
+                    or_conditions.append({"_id": ObjectId(job_id)})
+            except Exception:
+                pass
+
+            update_data: Dict[str, Any] = {"is_trashed": True, "trashed_at": now_str}
+            if user_id:
+                update_data["user_id"] = user_id
+
             res = await db.processing_jobs.update_one(
-                {"job_id": job_id},
-                {"$set": {"is_trashed": True, "trashed_at": now_str, "user_id": user_id}}
+                {"$or": or_conditions},
+                {"$set": update_data}
             )
-            if res.matched_count == 0:
+            if res.matched_count == 0 and user_id:
                 # If job was on disk but not yet in db, insert it trashed
                 jdir = _find_job_dir(job_id)
                 if jdir and (jdir / "processing_report.json").exists():
@@ -1060,13 +1111,14 @@ async def trash_job(
     _mark_job_trashed_on_disk(job_id, True)
 
     # Hide labels from Master Sheet
-    try:
-        from app.services.master_sheet.service import master_sheet_service
-        await master_sheet_service.trash_job_labels(user_id=user_id, job_id=job_id)
-    except Exception as e_ms:
-        logger.warning("Failed to trash master sheet labels for job %s: %s", job_id, str(e_ms))
+    if user_id:
+        try:
+            from app.services.master_sheet.service import master_sheet_service
+            await master_sheet_service.trash_job_labels(user_id=user_id, job_id=job_id)
+        except Exception as e_ms:
+            logger.warning("Failed to trash master sheet labels for job %s: %s", job_id, str(e_ms))
 
-    logger.info("User %s moved job %s to trash", user_id, job_id)
+    logger.info("User %s moved job %s to trash", user_id or "guest", job_id)
     return {"message": f"Batch {job_id} moved to trash successfully.", "job_id": job_id}
 
 
@@ -1077,16 +1129,23 @@ async def trash_job(
 )
 async def restore_job(
     job_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
 ):
     """Restore a job from trash."""
     db = get_db()
-    user_id = str(current_user["_id"])
+    user_id = str(current_user["_id"]) if current_user else None
 
     if db is not None:
         try:
+            or_conditions: List[Dict[str, Any]] = [{"job_id": job_id}, {"id": job_id}]
+            try:
+                if ObjectId.is_valid(job_id):
+                    or_conditions.append({"_id": ObjectId(job_id)})
+            except Exception:
+                pass
+
             await db.processing_jobs.update_one(
-                {"job_id": job_id},
+                {"$or": or_conditions},
                 {"$set": {"is_trashed": False}, "$unset": {"trashed_at": ""}}
             )
         except Exception as e:
@@ -1096,13 +1155,14 @@ async def restore_job(
     _mark_job_trashed_on_disk(job_id, False)
 
     # Restore labels to Master Sheet
-    try:
-        from app.services.master_sheet.service import master_sheet_service
-        await master_sheet_service.restore_job_labels(user_id=user_id, job_id=job_id)
-    except Exception as e_ms:
-        logger.warning("Failed to restore master sheet labels for job %s: %s", job_id, str(e_ms))
+    if user_id:
+        try:
+            from app.services.master_sheet.service import master_sheet_service
+            await master_sheet_service.restore_job_labels(user_id=user_id, job_id=job_id)
+        except Exception as e_ms:
+            logger.warning("Failed to restore master sheet labels for job %s: %s", job_id, str(e_ms))
 
-    logger.info("User %s restored job %s from trash", user_id, job_id)
+    logger.info("User %s restored job %s from trash", user_id or "guest", job_id)
     return {"message": f"Batch {job_id} restored successfully.", "job_id": job_id}
 
 
@@ -1113,31 +1173,46 @@ async def restore_job(
 )
 async def delete_job(
     job_id: str,
-    current_user: dict = Depends(get_current_user),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
 ):
     """Permanently delete a user processing job record."""
     db = get_db()
-    user_id = str(current_user["_id"])
+    user_id = str(current_user["_id"]) if current_user else None
 
     if db is not None:
         try:
-            # Delete from processing_jobs
-            await db.processing_jobs.delete_many({"job_id": job_id})
+            or_conditions: List[Dict[str, Any]] = [
+                {"job_id": job_id},
+                {"id": job_id},
+            ]
+            try:
+                if ObjectId.is_valid(job_id):
+                    or_conditions.append({"_id": ObjectId(job_id)})
+            except Exception:
+                pass
+
+            del_query: Dict[str, Any] = {"$or": or_conditions}
+            if user_id:
+                user_clauses = _get_user_clauses(user_id)
+                del_query = {"$and": [{"$or": user_clauses}, {"$or": or_conditions}]}
+
+            await db.processing_jobs.delete_many(del_query)
         except Exception as e_db:
             logger.warning("Database delete failed in delete_job: %s", str(e_db))
 
     # Cascade delete associated labels from Master Sheet
-    try:
-        from app.services.master_sheet.service import master_sheet_service
-        await master_sheet_service.delete_job_labels(user_id=user_id, job_id=job_id)
-        await master_sheet_service.cleanup_orphaned_labels(user_id=user_id)
-    except Exception as m_err:
-        logger.warning("Failed to cascade delete Master Sheet labels for job %s: %s", job_id, str(m_err))
+    if user_id:
+        try:
+            from app.services.master_sheet.service import master_sheet_service
+            await master_sheet_service.delete_job_labels(user_id=user_id, job_id=job_id)
+            await master_sheet_service.cleanup_orphaned_labels(user_id=user_id)
+        except Exception as m_err:
+            logger.warning("Failed to cascade delete Master Sheet labels for job %s: %s", job_id, str(m_err))
 
     # Clean up local storage directory completely
     _robust_remove_job_dir(job_id)
 
-    logger.info("User %s permanently deleted job record %s", user_id, job_id)
+    logger.info("Permanently deleted job record %s (user: %s)", job_id, user_id or "guest")
     return {"message": f"Batch {job_id} deleted permanently.", "job_id": job_id}
 
 

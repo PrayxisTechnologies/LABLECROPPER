@@ -105,12 +105,12 @@ export function moveLocalItemToTrash(jobId: string): void {
 
   try {
     const currentHistory = getLocalProcessingHistory();
-    const itemToTrash = currentHistory.find((x) => x.job_id === jobId);
-    const updatedHistory = currentHistory.filter((x) => x.job_id !== jobId);
+    const itemToTrash = currentHistory.find((x) => x.job_id === jobId || x.id === jobId);
+    const updatedHistory = currentHistory.filter((x) => x.job_id !== jobId && x.id !== jobId);
     localStorage.setItem(LOCAL_HISTORY_STORAGE_KEY, JSON.stringify(updatedHistory));
 
     if (itemToTrash) {
-      const currentTrash = getLocalTrash().filter((x) => x.job_id !== jobId);
+      const currentTrash = getLocalTrash().filter((x) => x.job_id !== jobId && x.id !== jobId);
       const updatedTrash = [itemToTrash, ...currentTrash].slice(0, 50);
       localStorage.setItem(LOCAL_TRASH_STORAGE_KEY, JSON.stringify(updatedTrash));
     }
@@ -125,12 +125,12 @@ export function restoreLocalItemFromTrash(jobId: string): void {
 
   try {
     const currentTrash = getLocalTrash();
-    const itemToRestore = currentTrash.find((x) => x.job_id === jobId);
-    const updatedTrash = currentTrash.filter((x) => x.job_id !== jobId);
+    const itemToRestore = currentTrash.find((x) => x.job_id === jobId || x.id === jobId);
+    const updatedTrash = currentTrash.filter((x) => x.job_id !== jobId && x.id !== jobId);
     localStorage.setItem(LOCAL_TRASH_STORAGE_KEY, JSON.stringify(updatedTrash));
 
     if (itemToRestore) {
-      const currentHistory = getLocalProcessingHistory().filter((x) => x.job_id !== jobId);
+      const currentHistory = getLocalProcessingHistory().filter((x) => x.job_id !== jobId && x.id !== jobId);
       const updatedHistory = [itemToRestore, ...currentHistory].slice(0, 50);
       localStorage.setItem(LOCAL_HISTORY_STORAGE_KEY, JSON.stringify(updatedHistory));
     }
@@ -145,11 +145,11 @@ export function removeLocalProcessingItem(jobId: string): LocalProcessingItem[] 
 
   try {
     const current = getLocalProcessingHistory();
-    const updated = current.filter((x) => x.job_id !== jobId);
+    const updated = current.filter((x) => x.job_id !== jobId && x.id !== jobId);
     localStorage.setItem(LOCAL_HISTORY_STORAGE_KEY, JSON.stringify(updated));
 
     const currentTrash = getLocalTrash();
-    const updatedTrash = currentTrash.filter((x) => x.job_id !== jobId);
+    const updatedTrash = currentTrash.filter((x) => x.job_id !== jobId && x.id !== jobId);
     localStorage.setItem(LOCAL_TRASH_STORAGE_KEY, JSON.stringify(updatedTrash));
 
     return updated;

@@ -175,6 +175,50 @@ RE_ORDER_NO_COLUMN = re.compile(
 )
 RE_ORDER_FALLBACK = re.compile(r"\b(\d{15,22}(?:_\d+)?)\b")
 
+EXCLUDED_SKU_WORDS: Set[str] = {
+    # Column headers & Table keywords
+    "QUANTITY", "QTY", "PRODUCT", "PRODUCT NAME", "PRODUCTNAME", "DESCRIPTION",
+    "SKU", "SKU ID", "ITEM", "ITEMS", "TOTAL", "TOTAL ITEMS", "SIZE", "FREE SIZE",
+    "ONE SIZE", "COLOR", "COLOUR", "ORDER", "ORDER NO", "ORDER ID", "SUB ORDER",
+    "SUBORDER", "SUBORDER ID", "SUB ORDER NO", "REFERENCE NO", "SNAPDEAL REFERENCE NO",
+    
+    # Financial & Tax terms
+    "AMOUNT ALREADY PAID", "ALREADY PAID", "AMOUNT", "PAID", "TAX", "INVOICE",
+    "TAX INVOICE", "ORIGINAL", "ORIGINAL FOR RECIPIENT", "GSTIN", "SELLER GSTIN",
+    "SELLER ADDRESS", "DELIVERY ADDRESS", "CUSTOMER ADDRESS", "ADDRESS",
+    "PRICE", "RATE", "TOTAL INCLUSIVE OF TAXES", "IGST", "CGST", "SGST",
+    
+    # Couriers & Logistics
+    "DELHIVERY", "SHADOWFAX", "XPRESSBEES", "EKART", "VALMO", "ECOM EXPRESS",
+    "BLUE DART", "DTDC", "AMAZON", "FLIPKART", "MEESHO", "SNAPDEAL",
+    "PREPAID", "COD", "COLLECT CASH", "CASH TO COLLECT", "SURFACE", "EXPRESS",
+    "AIR", "STANDARD", "STD", "BLR/RDD", "AWB", "AWB NO", "WAYBILL",
+    
+    # Standard boilerplate & notices
+    "NOT FOR RESALE", "PRINTED AT", "RESALE", "CUSTOMER ACKNOWLEDGEMENT",
+    "DECLARATION", "AUTHORIZED SIGNATORY", "NEED HELP", "SNAPDEAL APP",
+    "PRIZE SCHEME", "LUCKY DRAWS", "LOTTERY", "FREE", "SHIP", "BILL", "SOLD",
+    "CODE", "NAME", "UNMATCHED", "UNKNOWN", "UNKNOWN SKUS", "OTHER", "NA", "N/A",
+    "CITY/STATE", "PIN", "PINCODE", "DATE", "PKD", "WEIGHT", "DIMENSIONS",
+}
+
+
+def is_valid_sku_candidate(cand: str) -> bool:
+    """Validate whether candidate string is a real product SKU and not dummy text, truncated title, or a header."""
+    if not cand:
+        return False
+    raw_str = cand.strip()
+    # If ends with '..' or '...' or unicode ellipsis '…', it's a truncated product title/text, NOT a genuine SKU
+    if raw_str.endswith("..") or raw_str.endswith("...") or raw_str.endswith("\u2026") or re.search(r"\.{2,}$", raw_str):
+        return False
+    cleaned = raw_str.strip(":,-#/|.")
+    if len(cleaned) < 2 or cleaned.isdigit():
+        return False
+    upper = cleaned.upper()
+    if upper in EXCLUDED_SKU_WORDS:
+        return False
+    return True
+
 
 class PicklistGeneratorService:
     """Extracts SKUs and produces consolidated warehouse picking lists."""
@@ -236,13 +280,12 @@ class PicklistGeneratorService:
         seen_skus: Set[str] = set()
 
         def add_candidate(cand: str, qty: int = quantity):
-            cleaned = cand.strip().strip(":,-#/")
-            if (
-                len(cleaned) >= 2
-                and not cleaned.isdigit()
-                and cleaned.upper() not in seen_skus
-                and cleaned.upper() not in ("TAX", "INVOICE", "ORIGINAL", "SIZE", "QTY", "COLOR", "ORDER", "FREE", "SHIP", "BILL", "SOLD", "CODE", "NAME")
-            ):
+            if not is_valid_sku_candidate(cand):
+                return
+            cleaned = cand.strip().strip(":,-#/|.")
+            if not is_valid_sku_candidate(cleaned):
+                return
+            if cleaned.upper() not in seen_skus:
                 seen_skus.add(cleaned.upper())
                 extracted_items.append(
                     ExtractedSKU(
@@ -264,7 +307,7 @@ class PicklistGeneratorService:
                 elif re.search(r"\bSKU\s*ID\b", line, re.I) or ("description" in line.lower() and "qty" in line.lower()):
                     row_offset = 1
                     while idx + row_offset < len(lines):
-                        item_line = lines[idx + row_offset]
+                        item_line = lines[idx + row_offset].strip()
                         if re.search(r"\b(not\s*for\s*resale|printed\s*at|tax\s*invoice|sold\s*by|gstin)\b", item_line, re.I):
                             break
                         if item_line.startswith("FMP") or item_line.startswith("OD"):
@@ -272,39 +315,43 @@ class PicklistGeneratorService:
 
                         item_qty = 1
                         sku_cand = ""
+                        has_serial = bool(re.match(r"^\d+[\.\s|]+", item_line))
+
                         if "|" in item_line:
                             parts = [p.strip() for p in item_line.split("|")]
                             # Format 1: Serial | SKU ID | Description | QTY (e.g. "1 | Green 0193 | Rospack Daily... | 1")
                             if parts[0].isdigit() and len(parts) >= 2:
-                                sku_cand = parts[1].strip()
-                                if len(parts) >= 4 and parts[3].isdigit():
-                                    item_qty = max(1, int(parts[3]))
-                                elif len(parts) >= 3 and parts[2].isdigit():
-                                    item_qty = max(1, int(parts[2]))
-                            else:
-                                # Format 2: Serial+SKU | Description | QTY (e.g. "1 RSPK-PO10-GREEN-01 | ROSPACK... | 1")
-                                sku_cand = re.sub(r"^\d+[\.\s]+", "", parts[0]).strip()
-                                if len(parts) >= 3 and parts[2].isdigit():
-                                    item_qty = max(1, int(parts[2]))
-                                else:
+                                cand = parts[1].strip()
+                                if is_valid_sku_candidate(cand):
+                                    sku_cand = cand
+                                    if len(parts) >= 4 and parts[3].isdigit():
+                                        item_qty = max(1, int(parts[3]))
+                                    elif len(parts) >= 3 and parts[2].isdigit():
+                                        item_qty = max(1, int(parts[2]))
+                            elif has_serial:
+                                # Format 2: Serial+SKU | Description | QTY (e.g. "1 Rospack.pck10.AB040 | ROSPACK... | 1")
+                                cand = re.sub(r"^\d+[\.\s]+", "", parts[0]).strip()
+                                if is_valid_sku_candidate(cand):
+                                    sku_cand = cand
+                                    if len(parts) >= 3 and parts[2].isdigit():
+                                        item_qty = max(1, int(parts[2]))
+                                    else:
+                                        q_match = re.search(r"\b(\d{1,3})\s*$", item_line)
+                                        if q_match:
+                                            item_qty = max(1, int(q_match.group(1)))
+                        elif has_serial:
+                            m_serial = re.match(r"^\d+[\.\s]+([A-Za-z0-9_\-]+(?:\s+[A-Za-z0-9_\-]+)?)\s+(.+)", item_line)
+                            if m_serial:
+                                cand = m_serial.group(1).strip()
+                                if is_valid_sku_candidate(cand):
+                                    sku_cand = cand
                                     q_match = re.search(r"\b(\d{1,3})\s*$", item_line)
                                     if q_match:
                                         item_qty = max(1, int(q_match.group(1)))
-                        else:
-                            m_serial = re.match(r"^\d+[\.\s]+([A-Za-z0-9_\-]+(?:\s+[A-Za-z0-9_\-]+)?)\s+(.+)", item_line)
-                            if m_serial:
-                                sku_cand = m_serial.group(1).strip()
-                                q_match = re.search(r"\b(\d{1,3})\s*$", item_line)
-                                if q_match:
-                                    item_qty = max(1, int(q_match.group(1)))
-                            else:
-                                tokens = item_line.split()
-                                if tokens:
-                                    if tokens[0].isdigit() and len(tokens) > 1:
-                                        tokens = tokens[1:]
-                                    sku_cand = " ".join(tokens[:2]) if len(tokens) >= 2 else tokens[0]
 
-                        if sku_cand and len(sku_cand) >= 2 and not sku_cand.isdigit():
+                        # Description wrapping lines (like "Imperial Royal Perfume" or "Luxury Heritage")
+                        # do not have a serial number and will be safely ignored (never turned into fake SKUs!)
+                        if sku_cand and is_valid_sku_candidate(sku_cand):
                             add_candidate(sku_cand, item_qty)
                         row_offset += 1
                 # Case B2: Standard Meesho table header (SKU Size Qty Color Order No.)
@@ -333,32 +380,86 @@ class PicklistGeneratorService:
                         flags=re.I,
                     )[0].strip()
 
-                    if sku_candidate and len(sku_candidate) >= 2 and not sku_candidate.isdigit():
+                    if sku_candidate and is_valid_sku_candidate(sku_candidate):
                         add_candidate(sku_candidate, item_qty)
                     else:
                         parts = next_line.split()
-                        if parts:
+                        if parts and is_valid_sku_candidate(parts[0]):
                             add_candidate(parts[0], item_qty)
             # Case B3: Snapdeal table header (PRODUCT NAME ... QUANTITY)
-            elif re.search(r"\bPRODUCT\s*NAME\b", line, re.I) and ("quantity" in line.lower() or (idx + 1 < len(lines) and "quantity" in lines[idx + 1].lower())):
+            elif re.search(r"\bPRODUCT\s*NAME\b", line, re.I):
                 row_offset = 1
-                while idx + row_offset < len(lines) and row_offset <= 6:
-                    item_line = lines[idx + row_offset]
-                    if re.search(r"\b(amount\s*already\s*paid|collect\s*cash|seller\s*address|seller\s*gstin|snapdeal)\b", item_line, re.I):
+                table_lines: List[str] = []
+                detected_qty = quantity
+
+                while idx + row_offset < len(lines) and row_offset <= 10:
+                    item_line = lines[idx + row_offset].strip()
+                    # Stop boundary when table ends
+                    if re.search(
+                        r"\b(amount\s*already\s*paid|collect\s*cash|seller\s*address|seller\s*gstin|snapdeal\s*reference|slp\d|help\?|need\s*help)\b",
+                        item_line,
+                        re.I,
+                    ):
                         break
 
-                    q_match = re.search(r"\s+(\d{1,3})\s*$", item_line)
-                    item_qty = 1
-                    clean_sku_line = item_line
-                    if q_match:
-                        item_qty = max(1, int(q_match.group(1)))
-                        clean_sku_line = item_line[:q_match.start()].strip()
+                    # Header words repeat (e.g. QUANTITY) -> skip
+                    clean_header_check = item_line.strip(":,-#/|.").upper()
+                    if clean_header_check in ("QUANTITY", "QTY", "PRODUCT NAME", "PRODUCT"):
+                        row_offset += 1
+                        continue
 
-                    if clean_sku_line and not clean_sku_line.endswith("..") and len(clean_sku_line) >= 3 and not clean_sku_line.isdigit():
-                        add_candidate(clean_sku_line, item_qty)
-                    elif clean_sku_line and len(clean_sku_line) >= 3 and not clean_sku_line.isdigit() and not extracted_items:
-                        add_candidate(clean_sku_line.rstrip("."), item_qty)
+                    # If line is pure integer number (e.g. "1"), it is the quantity column!
+                    if item_line.isdigit():
+                        try:
+                            detected_qty = max(1, int(item_line))
+                        except ValueError:
+                            pass
+                        row_offset += 1
+                        continue
+
+                    # If line ends with quantity, e.g. "rospack.pck10.brown05 1"
+                    q_match = re.search(r"\s+(\d{1,3})\s*$", item_line)
+                    if q_match:
+                        try:
+                            detected_qty = max(1, int(q_match.group(1)))
+                            item_line = item_line[:q_match.start()].strip()
+                        except ValueError:
+                            pass
+
+                    if item_line:
+                        table_lines.append(item_line)
+
                     row_offset += 1
+
+                # In Snapdeal labels:
+                # Under "PRODUCT NAME", the structure is:
+                # - Line 1: Product title/description (often truncated with '..', e.g. "Rospack Eau De Parfu..")
+                # - Line 2 (niche wala): The actual Seller SKU code (e.g. "rospack.pck10.brown05")!
+                if table_lines:
+                    # Filter out truncated title lines ending with '..'
+                    non_truncated = [
+                        l for l in table_lines
+                        if not l.strip().endswith("..") and is_valid_sku_candidate(l)
+                    ]
+
+                    chosen_sku = ""
+                    # 1st Priority: Look for line with SKU characteristics (contains dots, hyphens, underscores, or alphanumeric pattern)
+                    # e.g. "rospack.pck10.brown05"
+                    sku_like = [
+                        l for l in non_truncated
+                        if re.search(r"[A-Za-z0-9]+[\.\-_][A-Za-z0-9]+", l)
+                    ]
+                    if sku_like:
+                        chosen_sku = sku_like[-1]  # Take the bottom-most matching SKU line
+                    elif non_truncated:
+                        chosen_sku = non_truncated[-1]  # The bottom line (niche wala)
+                    elif table_lines:
+                        last_clean = table_lines[-1].rstrip(".")
+                        if is_valid_sku_candidate(last_clean):
+                            chosen_sku = last_clean
+
+                    if chosen_sku and is_valid_sku_candidate(chosen_sku):
+                        add_candidate(chosen_sku, detected_qty)
 
         # 2. Table regex pattern (works even if lines were space-joined)
         if not extracted_items:
@@ -491,6 +592,10 @@ class PicklistGeneratorService:
         # Build SubSkuSummary list sorted alphabetically and numerically (letter and number wise)
         all_sub_skus: List[SubSkuSummary] = []
         for sku_name, data in sorted(sku_map.items(), key=lambda x: natural_sort_key(x[0])):
+            # Strictly filter out any header words, column labels, or dummy texts
+            if sku_name != "UNMATCHED" and not is_valid_sku_candidate(sku_name):
+                continue
+
             if sku_name == "UNMATCHED":
                 main_cat = "UNMATCHED"
             elif sku_name in sku_to_main:

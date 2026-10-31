@@ -34,7 +34,12 @@ from app.services.master_sheet.service import master_sheet_service
 from app.services.pdf.invoice_detector import invoice_detector_service
 from app.services.pdf.validator import pdf_validator_service
 from app.services.pdf.waybill_extractor import detect_marketplace, extract_waybill_id
-from app.services.picklist.generator import COLOR_KEYWORDS, get_main_sku_group, picklist_generator_service
+from app.services.picklist.generator import (
+    COLOR_KEYWORDS,
+    get_main_sku_group,
+    is_valid_sku_candidate,
+    picklist_generator_service,
+)
 from app.services.sku_intelligence.engine import SKUIntelligenceEngine
 
 
@@ -44,6 +49,9 @@ def extract_smart_sku_candidates(raw_sku: str) -> Tuple[str, str, List[str]]:
     Returns (default_sku_name, default_keyword, candidates_list).
     """
     clean_raw = raw_sku.strip()
+    if not clean_raw or not is_valid_sku_candidate(clean_raw):
+        return "UNKNOWN", "UNKNOWN", []
+
     upper_raw = clean_raw.upper()
 
     # 1. Tokenize by space, underscore, dash, slash, dot
