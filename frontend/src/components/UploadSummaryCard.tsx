@@ -443,25 +443,79 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
         }
       }
 
-      // Update local SKU list immediately
+      // Re-assign all sub-SKUs across all groups that match the updated keywords
+      const upperKws = new Set(finalKws.map((k) => k.trim().toUpperCase()));
+      const normKws = finalKws.map((k) => k.trim().toLowerCase().replace(/[\s_\-\.\/]+/g, ""));
+
+      let movedVariants: Array<{ sku: string; label_count: number; quantity: number }> = [];
+
       setLocalMainSkus((prev) => {
-        return prev.map((grp) => {
-          if (grp.main_sku.toUpperCase() === oldSkuName.trim().toUpperCase()) {
-            return {
-              ...grp,
-              main_sku: cleanNewSku,
-              sub_skus: grp.sub_skus.map((s) => ({ ...s, main_sku: cleanNewSku })),
-            };
+        const movedSubs: any[] = [];
+        const next = prev.map((grp) => {
+          if (grp.main_sku.toUpperCase() === cleanNewSku) {
+            return grp;
           }
-          return grp;
-        });
+          const keepSubs: any[] = [];
+          for (const sub of grp.sub_skus) {
+            const subUpper = sub.sku.trim().toUpperCase();
+            const subNorm = sub.sku.trim().toLowerCase().replace(/[\s_\-\.\/]+/g, "");
+            // Exact match or compact keyword match (exact match & longest match priority)
+            const isMatch = upperKws.has(subUpper) || normKws.some((kw) => kw === subNorm || (kw.length >= 6 && subNorm.includes(kw)));
+            if (isMatch) {
+              movedSubs.push({ ...sub, main_sku: cleanNewSku });
+            } else {
+              keepSubs.push(sub);
+            }
+          }
+          const removedLabels = grp.sub_skus.filter((s) => !keepSubs.includes(s)).reduce((sum, s) => sum + s.label_count, 0);
+          const removedQty = grp.sub_skus.filter((s) => !keepSubs.includes(s)).reduce((sum, s) => sum + s.quantity, 0);
+          return {
+            ...grp,
+            label_count: Math.max(0, grp.label_count - removedLabels),
+            total_quantity: Math.max(0, grp.total_quantity - removedQty),
+            sub_skus: keepSubs,
+          };
+        }).filter((grp) => grp.sub_skus.length > 0 || grp.main_sku.toUpperCase() === cleanNewSku);
+
+        movedVariants = movedSubs;
+
+        // Add moved sub-skus to target group
+        const targetIdx = next.findIndex((g) => g.main_sku.toUpperCase() === cleanNewSku);
+        if (targetIdx >= 0) {
+          const tg = next[targetIdx];
+          const existingSubKeys = new Set(tg.sub_skus.map((s: any) => s.sku));
+          const newToAdd = movedSubs.filter((m) => !existingSubKeys.has(m.sku));
+          const addedLabels = newToAdd.reduce((sum, m) => sum + m.label_count, 0);
+          const addedQty = newToAdd.reduce((sum, m) => sum + m.quantity, 0);
+          next[targetIdx] = {
+            ...tg,
+            main_sku: cleanNewSku,
+            label_count: tg.label_count + addedLabels,
+            total_quantity: tg.total_quantity + addedQty,
+            sub_skus: [...tg.sub_skus.map((s: any) => ({ ...s, main_sku: cleanNewSku })), ...newToAdd],
+          };
+        }
+        return next;
       });
 
       // Queue resolution for PDF update
-      setPendingResolutions((prev) => [
-        ...prev.filter((r) => r.oldSku !== oldSkuName),
+      const resolutionItems = [
+        ...movedVariants.map((m) => ({ oldSku: m.sku, newSku: cleanNewSku, keyword: m.sku })),
         { oldSku: oldSkuName, newSku: cleanNewSku, keyword: finalKws.join(", ") },
+      ];
+      setPendingResolutions((prev) => [
+        ...prev.filter((r) => !resolutionItems.some((ri) => ri.oldSku === r.oldSku)),
+        ...resolutionItems,
       ]);
+
+      // Automatically sync resolution to backend if onConfirmSku is available
+      if (onConfirmSku && resolutionItems.length > 0) {
+        try {
+          await onConfirmSku({ resolutions: resolutionItems });
+        } catch (confirmErr) {
+          console.warn("onConfirmSku sync notice:", confirmErr);
+        }
+      }
 
       setEditSuccessSku(cleanNewSku);
       setTimeout(() => setEditSuccessSku(null), 3000);

@@ -502,15 +502,19 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
 
       // Action: CHECK_PENDING_VAULT_IMPORT (Called by content script on page load / sync)
       if (message.action === "CHECK_PENDING_VAULT_IMPORT") {
-        // Fast-path: deliver cached in-memory payload instantly (< 1ms)!
+        // Fast-path: deliver cached in-memory payload instantly (< 1ms) and consume once
         if (memoryVaultPayloads && memoryVaultPayloads.length > 0 && Date.now() - memoryVaultTimestamp < 120000) {
-          sendResponse({ success: true, pendingImport: { files: memoryVaultPayloads } });
+          const filesToSend = memoryVaultPayloads;
+          memoryVaultPayloads = null;
+          await chrome.storage.local.remove(PENDING_VAULT_IMPORT_KEY);
+          sendResponse({ success: true, pendingImport: { files: filesToSend } });
           return;
         }
 
         const stored = await chrome.storage.local.get(PENDING_VAULT_IMPORT_KEY);
         const importData = stored[PENDING_VAULT_IMPORT_KEY];
         if (importData && Date.now() - (importData.timestamp || 0) < 180000) {
+          await chrome.storage.local.remove(PENDING_VAULT_IMPORT_KEY);
           if (Array.isArray(importData.files) && importData.files.length > 0) {
             sendResponse({ success: true, pendingImport: { files: importData.files } });
             return;

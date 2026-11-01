@@ -595,26 +595,36 @@ async def resolve_job_ambiguity(
 
         matched_resolution_sku: Optional[str] = None
 
-        for res in payload.resolutions:
+        # Sort resolutions longest-keyword first so more specific rules (e.g. 'Rospack 80ml 0181') take priority over shorter ones ('Rospack 80ml')
+        sorted_resolutions = sorted(
+            payload.resolutions,
+            key=lambda r: (
+                len((r.matching_keyword or r.raw_product_text or "").strip()),
+                len((r.matching_keyword or r.raw_product_text or "").strip().split()),
+            ),
+            reverse=True,
+        )
+
+        for res in sorted_resolutions:
             clean_chosen = res.chosen_sku.strip()
             keyword_val = (res.matching_keyword or res.chosen_sku or res.raw_product_text).strip()
             norm_kw = normalize_text(keyword_val)
             norm_raw_prod = normalize_text(res.raw_product_text)
 
             is_match = False
-            # When splitting or resolving a specific variant, match against that specific keyword
-            if norm_kw and norm_kw != norm_raw_prod:
+            # 1. Exact match on Candidate SKU (Top Priority)
+            if norm_kw and (norm_kw == norm_c_sku or norm_kw in existing_assigned):
+                is_match = True
+            elif norm_raw_prod and (norm_raw_prod == norm_c_sku or norm_raw_prod in existing_assigned):
+                is_match = True
+            # 2. Longest partial match on Candidate SKU or page text
+            elif norm_kw and norm_kw != norm_raw_prod:
                 if norm_kw in norm_c_sku or norm_kw in norm_c_text or norm_kw in existing_assigned:
                     is_match = True
                 elif keyword_val.upper() in raw_sku_text.upper() or keyword_val.upper() in raw_page_text.upper():
                     is_match = True
             else:
-                # Direct match against candidate SKU or previously assigned item
-                if norm_raw_prod and (norm_raw_prod == norm_c_sku or norm_raw_prod in existing_assigned):
-                    is_match = True
-                elif norm_kw and (norm_kw == norm_c_sku or norm_kw in existing_assigned):
-                    is_match = True
-                elif norm_kw and (norm_kw in norm_c_sku or norm_kw in norm_c_text):
+                if norm_kw and (norm_kw in norm_c_sku or norm_kw in norm_c_text):
                     is_match = True
                 elif norm_raw_prod and (norm_raw_prod in norm_c_sku or norm_raw_prod in norm_c_text):
                     is_match = True

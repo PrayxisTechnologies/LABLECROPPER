@@ -59,7 +59,7 @@ function broadcastExtensionReady() {
       type: "LABELFLOW_EXTENSION_STATUS",
       installed: true,
       vaultActive: true,
-      version: "2.8.4",
+      version: "2.8.5",
       auth: auth,
     },
     "*"
@@ -74,7 +74,8 @@ function deliverFilesToPage(files, sourceDesc) {
   if (!files || files.length === 0) return;
   const hash = files.map((f) => `${f.name || f.id}_${f.size || 0}`).sort().join("|");
   const now = Date.now();
-  if (hash === lastDeliveredBatchHash && now - lastDeliveredTime < 10000) {
+  if (hash === lastDeliveredBatchHash && now - lastDeliveredTime < 30000) {
+    console.log(`[LabelFlow Extension] Skipping duplicate batch delivery within 30s (${sourceDesc})`);
     return;
   }
   lastDeliveredBatchHash = hash;
@@ -153,17 +154,15 @@ if (typeof chrome !== "undefined" && chrome.storage && chrome.storage.onChanged)
   });
 }
 
-// 3. Tab visibility / focus triggers (delivers immediately when tab is brought to foreground)
+// 3. Tab visibility / focus triggers (keep extension status and auth synchronized)
 document.addEventListener("visibilitychange", () => {
   if (document.visibilityState === "visible") {
     broadcastExtensionReady();
-    checkAndDeliverPendingVaultImport();
   }
 });
 
 window.addEventListener("focus", () => {
   broadcastExtensionReady();
-  checkAndDeliverPendingVaultImport();
 });
 
 // Real-time synchronization when user logs in/out or crops labels on website

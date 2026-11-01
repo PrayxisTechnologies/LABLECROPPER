@@ -41,19 +41,19 @@ RE_INVOICE_TABLE_START = re.compile(
 )
 
 # ==============================================================================
-# ✂️ MEESHO A4 LABEL CROP BOUNDS (DYNAMIC TAX INVOICE POSITIONING)
+# ✂️ MEESHO A4 LABEL CROP BOUNDS (DYNAMIC TOP & BOTTOM DETECTION)
 # ==============================================================================
 # Standard Meesho A4 page (595.3 x 841.9 pt) margin bounds:
-# X0 = Left margin (8.0 pt - label ke outer black border se 2 pt pehle)
-# Y0 = Top margin (16.0 pt - "Customer Address" ke outer black border se 2 pt upar)
-# X1 = Right margin (586.0 pt - right outer black border ke 2 pt baad)
-# Y1 = Dynamic bottom cutoff! Ab hardcoded 353.5 nahi hai - har page par 'TAX INVOICE'
-#      search karke dynamic cutoff lagaya jata hai taaki long address (5-7 lines)
-#      ya multiple products par Product Details table kabhi bhi cut na ho!
-MEESHO_CROP_X0 = 8.0
-MEESHO_CROP_Y0 = 16.0
-MEESHO_CROP_X1 = 586.0
-MEESHO_DEFAULT_CROP_Y1 = 353.5
+# X0 = Left margin (4.0 pt - outer black border se 3.5 pt safe margin)
+# Y0 = Top margin (4.0 pt - top outer black border line se safe breathing distance)
+# X1 = Right margin (591.0 pt - right outer black border ke 3.5 pt baad)
+# Y1 = Dynamic bottom cutoff! Har page par 'TAX INVOICE' / 'Original For Recipient'
+#      search karke table ke exact bottom black border line par cutoff lagaya jata hai
+#      taaki Product Details table aur TAX INVOICE wali line 100% complete aaye!
+MEESHO_CROP_X0 = 4.0
+MEESHO_CROP_Y0 = 4.0
+MEESHO_CROP_X1 = 591.0
+MEESHO_DEFAULT_CROP_Y1 = 390.0
 MEESHO_CROP_Y1 = MEESHO_DEFAULT_CROP_Y1  # Backward compatibility
 # ==============================================================================
 
@@ -118,41 +118,191 @@ class PDFPageInspector:
     """High-speed inspector analyzing PDF pages for shipping label and invoice boundaries."""
 
     def detect_tax_invoice_separator(self, page: fitz.Page, width: float, height: float) -> float:
-        """Dynamically locate the boundary between shipping label and GST Tax Invoice in sub-millisecond time.
+        """Dynamically locate the bottom boundary of Meesho shipping label in sub-millisecond time.
 
-        Strictly terminates at the 'TAX INVOICE' / 'Original For Recipient' line at the bottom
-        of the Product Details table (Y ~350 pt). Never bleeds into 'BILL TO / SHIP TO' or the tax invoice table.
+        Strictly terminates at the bottom black horizontal border line right below
+        the 'TAX INVOICE' / 'Original For Recipient' line of the shipping label (Y ~320-425 pt).
+        Guarantees that Product Details (SKU, Size, Qty, Color, Order No) and the TAX INVOICE footer
+        line are 100% captured, matching the exact e-cropper reference layout.
+        Never bleeds into the lower GST tax invoice table (Y >= 440 pt).
         """
-        min_search_y = max(180.0, height * 0.22)
-        # Separator is strictly in the upper half of A4 page (never below 368 pt where BILL TO / SHIP TO starts)
-        max_search_y = min(368.0, height * 0.44)
+        drawings = page.get_drawings()
 
-        for phrase in ("TAX INVOICE", "Original For Recipient", "Bill of Supply"):
+        # Step 1: Primary Search - Look for 'TAX INVOICE' / 'Original For Recipient' inside the shipping label
+        # In Meesho shipping labels, this line sits at Y = 280 to 430 pt.
+        # (The lower tax invoice table's header is located at Y >= 440 pt).
+        for phrase in (
+            "Original For Recipient",
+            "Original for Recipient",
+            "Original for recipient",
+            "TAX INVOICE",
+            "Bill of Supply",
+        ):
             try:
                 hits = page.search_for(phrase)
-                valid_hits = [r for r in hits if min_search_y <= r.y0 <= max_search_y]
+                # Valid shipping label footer hits are strictly in the upper half of A4 (280.0 <= Y <= 435.0)
+                valid_hits = [r for r in hits if 280.0 <= r.y0 <= 435.0]
                 if valid_hits:
-                    # Pick the top-most hit (first one on the page)
+                    # Pick the top-most hit in this range (the shipping label footer)
                     first_hit = min(valid_hits, key=lambda r: r.y0)
                     same_line_rects = [r for r in valid_hits if abs(r.y0 - first_hit.y0) <= 12.0]
                     line_bottom_y = max(r.y1 for r in same_line_rects)
-                    # +3.5 pt padding covers the horizontal bottom border line cleanly
-                    return round(min(363.0, line_bottom_y + 3.5), 2)
+
+                    # Look in drawings for the solid horizontal border line right below this text
+                    h_lines_below = []
+                    for d in drawings:
+                        if d.get("dashes"):
+                            continue
+                        dr = d.get("rect")
+                        if dr and dr.height <= 3.5 and dr.width >= 150.0 and line_bottom_y - 2.0 <= dr.y0 <= line_bottom_y + 12.0:
+                            h_lines_below.append(dr.y1)
+                        for item in d.get("items", []):
+                            if item[0] == "l":
+                                p1, p2 = item[1], item[2]
+                                if abs(p1.y - p2.y) <= 2.0 and abs(p1.x - p2.x) >= 150.0 and line_bottom_y - 2.0 <= p1.y <= line_bottom_y + 12.0:
+                                    h_lines_below.append((p1.y + p2.y) / 2.0)
+                            elif item[0] == "re":
+                                r = item[1]
+                                if r.height <= 3.5 and r.width >= 150.0 and line_bottom_y - 2.0 <= r.y0 <= line_bottom_y + 12.0:
+                                    h_lines_below.append(r.y1)
+
+                    if h_lines_below:
+                        # Add +2.5 pt stroke allowance to ensure bottom black border is 100% visible
+                        return round(min(435.0, max(h_lines_below) + 2.5), 2)
+                    else:
+                        # Fallback +4.5 pt below the text
+                        return round(min(435.0, line_bottom_y + 4.5), 2)
             except Exception:
                 pass
 
-        # Check for 'Product Details' / 'Order No' table
-        for phrase in ("Product Details", "Order No"):
+        # Step 2: Secondary Search - Look for 'Product Details' / 'Order No' table
+        for phrase in ("Product Details", "Order No.", "Order No", "Free Size", "One Size", "Color"):
             try:
                 hits = page.search_for(phrase)
-                valid_hits = [r for r in hits if min_search_y <= r.y0 <= max_search_y]
+                valid_hits = [r for r in hits if 260.0 <= r.y0 <= 410.0]
                 if valid_hits:
                     first_hit = min(valid_hits, key=lambda r: r.y0)
-                    return round(min(363.0, first_hit.y1 + 54.0), 2)
+                    # Check drawings for solid horizontal lines below this table header
+                    table_bot_lines = []
+                    for d in drawings:
+                        if d.get("dashes"):
+                            continue
+                        dr = d.get("rect")
+                        if dr and dr.height <= 3.5 and dr.width >= 150.0 and first_hit.y0 + 30.0 <= dr.y0 <= 435.0:
+                            table_bot_lines.append(dr.y1)
+                        for item in d.get("items", []):
+                            if item[0] == "l":
+                                p1, p2 = item[1], item[2]
+                                if abs(p1.y - p2.y) <= 2.0 and abs(p1.x - p2.x) >= 150.0 and first_hit.y0 + 30.0 <= p1.y <= 435.0:
+                                    table_bot_lines.append((p1.y + p2.y) / 2.0)
+                            elif item[0] == "re":
+                                r = item[1]
+                                if r.height <= 3.5 and r.width >= 150.0 and first_hit.y0 + 30.0 <= r.y0 <= 435.0:
+                                    table_bot_lines.append(r.y1)
+
+                    if table_bot_lines:
+                        # Pick bottom-most solid line of the Product Details table
+                        return round(min(435.0, max(table_bot_lines) + 2.5), 2)
+
+                    return round(min(435.0, first_hit.y1 + 68.0), 2)
             except Exception:
                 pass
 
+        # Step 3: Default fallback
         return MEESHO_DEFAULT_CROP_Y1
+
+    def detect_meesho_label_rect(self, page: fitz.Page, width: float, height: float) -> fitz.Rect:
+        """Dynamically detect the exact 4-sided bounding rectangle of Meesho shipping label.
+
+        Guarantees the top horizontal outer black border line is 100% captured,
+        along with the left, right, and bottom borders including the full Product Details table
+        and the TAX INVOICE footer line.
+        """
+        # Step 1: Detect bottom boundary (where Tax Invoice begins)
+        crop_y1 = self.detect_tax_invoice_separator(page, width, height)
+
+        # Step 2: Detect top horizontal border line and side borders from vector drawings
+        drawings = page.get_drawings()
+        top_lines = []
+        left_lines = []
+        right_lines = []
+
+        for d in drawings:
+            if d.get("dashes"):
+                continue
+            dr = d.get("rect")
+            if dr:
+                # Top horizontal line / border
+                if dr.height <= 4.0 and dr.width >= 70.0 and 0.0 <= dr.y0 <= 35.0:
+                    top_lines.append(dr.y0)
+                # Black filled banner at top right (Prepaid: Do not collect cash / Check payable amount)
+                elif dr.height >= 8.0 and dr.width >= 70.0 and 0.0 <= dr.y0 <= 35.0:
+                    top_lines.append(dr.y0)
+                # Vertical side borders
+                elif dr.width <= 4.0 and dr.height >= 120.0 and dr.y0 <= 35.0:
+                    if dr.x0 < 35.0:
+                        left_lines.append(dr.x0)
+                    elif dr.x1 >= 540.0:
+                        right_lines.append(dr.x1)
+
+            for item in d.get("items", []):
+                if item[0] == "l":
+                    p1, p2 = item[1], item[2]
+                    # Solid horizontal line near top
+                    if abs(p1.y - p2.y) <= 2.0 and abs(p1.x - p2.x) >= 70.0 and 0.0 <= p1.y <= 35.0:
+                        top_lines.append((p1.y + p2.y) / 2.0)
+                    # Vertical border lines
+                    elif abs(p1.x - p2.x) <= 2.0 and abs(p1.y - p2.y) >= 120.0 and min(p1.y, p2.y) <= 35.0:
+                        lx = (p1.x + p2.x) / 2.0
+                        if lx < 35.0:
+                            left_lines.append(lx)
+                        elif lx >= 540.0:
+                            right_lines.append(lx)
+                elif item[0] == "re":
+                    r = item[1]
+                    if r.height <= 4.0 and r.width >= 70.0 and 0.0 <= r.y0 <= 35.0:
+                        top_lines.append(r.y0)
+                    elif r.height >= 8.0 and r.width >= 70.0 and 0.0 <= r.y0 <= 35.0:
+                        top_lines.append(r.y0)
+                    elif r.width <= 4.0 and r.height >= 120.0 and r.y0 <= 35.0:
+                        if r.x0 < 35.0:
+                            left_lines.append(r.x0)
+                        elif r.x1 >= 540.0:
+                            right_lines.append(r.x1)
+
+        # Step 3: Compute top y0 with safe 4.5 pt breathing room above the line
+        if top_lines:
+            box_y0 = max(0.0, min(top_lines) - 4.5)
+        else:
+            # Fallback based on text search
+            hits = []
+            for kw in ("Customer Address", "CustomerAddress", "Deliver to:", "Prepaid", "Do not collect", "payable amount", "Cash on delivery", "Pickup"):
+                hits.extend(page.search_for(kw))
+            valid_top_hits = [h for h in hits if h.y0 < 45.0]
+            if valid_top_hits:
+                first_text_y = min(h.y0 for h in valid_top_hits)
+                box_y0 = max(0.0, first_text_y - 15.0)
+            else:
+                box_y0 = MEESHO_CROP_Y0
+
+        # Step 4: Compute left x0 and right x1
+        box_x0 = max(0.0, min(left_lines) - 3.5) if left_lines else MEESHO_CROP_X0
+        box_x1 = min(width, max(right_lines) + 3.5) if right_lines else MEESHO_CROP_X1
+
+        # Double check bottom horizontal line near crop_y1
+        for d in drawings:
+            if d.get("dashes"):
+                continue
+            dr = d.get("rect")
+            if dr and dr.height <= 3.5 and dr.width >= 150.0 and abs(dr.y0 - crop_y1) <= 6.0:
+                crop_y1 = max(crop_y1, dr.y1 + 2.5)
+            for item in d.get("items", []):
+                if item[0] == "l":
+                    p1, p2 = item[1], item[2]
+                    if abs(p1.y - p2.y) <= 2.0 and abs(p1.x - p2.x) >= 150.0 and abs(p1.y - crop_y1) <= 6.0:
+                        crop_y1 = max(crop_y1, ((p1.y + p2.y) / 2.0) + 2.5)
+
+        return fitz.Rect(round(box_x0, 2), round(box_y0, 2), round(box_x1, 2), round(crop_y1, 2))
 
     def is_flipkart_label(self, header_text: str, full_text: str = "") -> bool:
         """Detect if page text corresponds to a genuine Flipkart or Shopsy shipping label."""
@@ -688,19 +838,14 @@ class PDFPageInspector:
                     marketplace="Meesho",
                 )
 
-            # Step 2: Dynamically detect separator line between label and invoice (~0.05ms)
-            crop_y1 = self.detect_tax_invoice_separator(page, width, height)
+            # Step 2: Dynamically detect complete 4-sided bounding rectangle with outer border
+            crop_box = self.detect_meesho_label_rect(page, width, height)
+            crop_y1 = crop_box.y1
 
             # Step 3: Extract text up to crop_y1 + 10.0 pt (shipping label area)
             top_clip = fitz.Rect(0, 0, width, crop_y1 + 10.0)
             top_text = page.get_text("text", clip=top_clip).strip()
 
-            crop_box = fitz.Rect(
-                MEESHO_CROP_X0,
-                MEESHO_CROP_Y0,
-                MEESHO_CROP_X1,
-                crop_y1,
-            )
             return PageInspectionResult(
                 page_number=page_index + 1,
                 width=width,

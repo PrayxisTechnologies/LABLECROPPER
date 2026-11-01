@@ -55,9 +55,12 @@ def get_main_sku_group(
         except Exception:
             pass
 
-    # 2. Second Priority: Match against user's saved SKUs (canonical codes & keywords sorted longest first)
+    # 2. Second Priority: Match against user's saved SKUs (Exact match first, then longest phrase)
     if user_skus:
         sku_clean_upper = sku_clean.upper()
+        sku_clean_compact = re.sub(r"[\s_\-\.\/]+", "", sku_clean_upper)
+        sku_clean_subtokens = set(t.upper() for t in re.findall(r"[A-Za-z]+|\d+", sku_clean))
+
         all_user_phrases: List[Tuple[str, str]] = []
         for u in user_skus:
             if not u.get("is_active", True):
@@ -72,13 +75,19 @@ def get_main_sku_group(
                 if kw_str and kw_str not in ("UNKNOWN", "UNMATCHED") and (kw_str, code_upper) not in all_user_phrases:
                     all_user_phrases.append((kw_str, code_upper))
 
+        # PASS 1: 100% EXACT MATCH on candidate SKU (Absolute Top Priority!)
+        # If candidate SKU exactly equals a keyword/code, it MUST win immediately over any partial match
+        for phrase_str, code_upper in all_user_phrases:
+            compact_phrase = re.sub(r"[\s_\-\.\/]+", "", phrase_str)
+            if phrase_str == sku_clean_upper or compact_phrase == sku_clean_compact:
+                return code_upper
+
+        # PASS 2: LONGEST MATCH (Length Priority: Sort by character length descending, then token count descending)
+        # More specific/longer phrases (e.g. 'ROSPACK 80ML 0181' len 17) evaluate strictly before shorter ones ('ROSPACK 80ML' len 12)
         all_user_phrases.sort(
-            key=lambda x: (len(x[0].split()), len(x[0])),
+            key=lambda x: (len(x[0]), len(x[0].split())),
             reverse=True,
         )
-
-        sku_clean_subtokens = set(t.upper() for t in re.findall(r"[A-Za-z]+|\d+", sku_clean))
-        sku_clean_compact = re.sub(r"[\s_\-\.\/]+", "", sku_clean_upper)
 
         product_text_clean = ""
         if full_text:
@@ -100,7 +109,7 @@ def get_main_sku_group(
         for phrase_str, code_upper in all_user_phrases:
             pattern = _compile_boundary_pattern(phrase_str)
             compact_phrase = phrase_str.replace(" ", "")
-            if phrase_str == sku_clean_upper or pattern.search(sku_clean_upper):
+            if pattern.search(sku_clean_upper):
                 return code_upper
             if phrase_str in sku_clean_subtokens or compact_phrase in sku_clean_subtokens:
                 return code_upper

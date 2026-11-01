@@ -1322,20 +1322,21 @@ document.addEventListener("DOMContentLoaded", () => {
         }
       } catch {}
     }
-      } catch {}
-    }
 
     return null;
   }
 
   // --- Main Action: Print Selected (N) with Cloud Binary Retrieval ---
+  let isCropInProgress = false;
   if (cropSelectedBtn) {
     cropSelectedBtn.addEventListener("click", async () => {
+      if (isCropInProgress) return;
       const selected = pendingItems.filter((i) => i.selected);
       if (selected.length === 0) {
         showBanner("Please select at least 1 label to print & crop.", "error");
         return;
       }
+      isCropInProgress = true;
 
       // Gatekeeper Check: Ensure user is connected
       if (!currentAuthState || !currentAuthState.isLoggedIn) {
@@ -1343,6 +1344,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (!currentAuthState || !currentAuthState.isLoggedIn) {
+        isCropInProgress = false;
         showBanner(
           "🔒 Login Required: PDF upload & auto-crop use karne ke liye pehle login karein (Free Account).",
           "error"
@@ -1388,6 +1390,7 @@ document.addEventListener("DOMContentLoaded", () => {
       }
 
       if (filePayloads.length === 0) {
+        isCropInProgress = false;
         cropSelectedBtn.disabled = false;
         updateCtaButton();
         const namesList = failedItems.length > 0 ? failedItems.join(", ") : "Selected file(s)";
@@ -1433,6 +1436,7 @@ document.addEventListener("DOMContentLoaded", () => {
               window.close();
             }, 700);
           } else {
+            isCropInProgress = false;
             cropSelectedBtn.disabled = false;
             updateCtaButton();
             showBanner(response?.error || "Error transferring files to website.", "error");

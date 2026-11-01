@@ -98,9 +98,9 @@ class SKUIntelligenceEngine:
                 self.all_phrases.append((norm_name, code, False, prio))
                 seen_phrase_sku.add((norm_name, code))
 
-        # Sort all phrases: Longer token counts first, then longer character lengths, then canonical, then priority
+        # Sort all phrases: Longer character length first, then longer token counts, then canonical, then priority
         self.all_phrases.sort(
-            key=lambda x: (len(x[0].split()), len(x[0]), 1 if x[2] else 0, x[3]),
+            key=lambda x: (len(x[0]), len(x[0].split()), 1 if x[2] else 0, x[3]),
             reverse=True,
         )
 
@@ -120,10 +120,11 @@ class SKUIntelligenceEngine:
         """Match label text and optional candidate SKU against user's saved database.
 
         Priority Hierarchy:
-        1. Exact/Longest Phrase Match in Candidate SKU (e.g. 'rospack 80ml' > 'rospack', Confidence = 1.0)
-        2. Exact/Longest Phrase Match in Full Label Text (Longest phrase first, Confidence = 0.98)
-        3. Multi-token Word Match from user's saved SKUs (Confidence = 0.85)
-        4. Specific Saved User Decisions (Confidence = 0.80)
+        1. Exact Match on Candidate SKU (100% Top Priority)
+        2. Longest Partial Phrase Match in Candidate SKU (Length Priority: longer phrases evaluate strictly before shorter ones)
+        3. Exact/Longest Phrase Match in Full Label Text
+        4. Multi-token Word Match from user's saved SKUs
+        5. Specific Saved User Decisions
         """
         # -------------------------------------------------------------
         # Level 0: Direct Targeted Candidate SKU Match
@@ -134,32 +135,45 @@ class SKUIntelligenceEngine:
             cand_subtokens = set(t.lower() for t in re.findall(r"[A-Za-z]+|\d+", cand_clean))
             compact_cand = re.sub(r"[\s_\-\.\/]+", "", norm_cand)
 
-            # Check all saved phrases strictly sorted longest-first
+            # Phase 0A: 100% EXACT MATCH on Candidate SKU (Absolute Top Priority!)
+            for phrase, code, is_canonical, _ in self.all_phrases:
+                compact_phrase = phrase.replace(" ", "")
+                if phrase == norm_cand or compact_phrase == compact_cand:
+                    m_type = "candidate_canonical" if is_canonical else "candidate_keyword"
+                    return code, m_type, 1.0, False, [code]
+
+            # Direct exact match in user saved decisions
+            if norm_cand in self.decisions_map:
+                chosen = self.decisions_map[norm_cand]
+                return chosen, "saved_decision_cand", 1.0, False, [chosen]
+
+            # Phase 0B: LONGEST PARTIAL MATCH on Candidate SKU (Length Priority)
+            # Phrases are strictly sorted longest-first so 'rospack 80ml 0181' wins over 'rospack 80ml'
             for phrase, code, is_canonical, _ in self.all_phrases:
                 p_pattern = r"(?<![a-z0-9])" + re.escape(phrase) + r"(?![a-z0-9])"
                 compact_phrase = phrase.replace(" ", "")
 
-                # 1. Exact phrase or standard word-boundary match
-                if phrase == norm_cand or re.search(p_pattern, norm_cand):
+                # 1. Standard word-boundary match
+                if re.search(p_pattern, norm_cand):
                     m_type = "candidate_canonical" if is_canonical else "candidate_keyword"
-                    return code, m_type, 1.0, False, [code]
+                    return code, m_type, 0.98, False, [code]
 
                 # 2. Sub-token boundary match (e.g. 'rspk10brown002' -> tokens ['rspk', '10', 'brown', '002'])
                 if phrase in cand_subtokens or compact_phrase in cand_subtokens:
                     m_type = "candidate_token" if is_canonical else "candidate_keyword"
-                    return code, m_type, 0.98, False, [code]
+                    return code, m_type, 0.95, False, [code]
 
-                # 3. Compact substring match for distinct keywords (e.g. 'brown' inside 'rspk10brown002' or 'po10green128')
+                # 3. Compact substring match for distinct keywords (e.g. 'brown' inside 'rspk10brown002')
                 if len(compact_phrase) >= 4 and compact_phrase in compact_cand:
                     m_type = "candidate_submatch" if is_canonical else "candidate_keyword"
-                    return code, m_type, 0.95, False, [code]
+                    return code, m_type, 0.92, False, [code]
 
             # Multi-token candidate match (longer token sets first)
             cand_words = set(norm_cand.split())
             for phrase, code, _, _ in self.all_phrases:
                 tokens = phrase.split()
                 if len(tokens) >= 2 and all(t in cand_words or t in cand_subtokens for t in tokens):
-                    return code, "candidate_tokens", 0.92, False, [code]
+                    return code, "candidate_tokens", 0.90, False, [code]
 
         if not raw_text:
             return None, "no_text", 0.0, False, []

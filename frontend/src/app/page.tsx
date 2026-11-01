@@ -290,6 +290,7 @@ export default function HomePage() {
   };
 
   const lastExtensionImportRef = useRef<{ hash: string; timestamp: number }>({ hash: "", timestamp: 0 });
+  const isExecutingExtensionImportRef = useRef<boolean>(false);
 
   /**
    * Dedicated Chrome Extension 1-Click Vault Import Handler
@@ -299,48 +300,60 @@ export default function HomePage() {
   const handleExtensionImportFiles = async (incomingFiles: File[]) => {
     if (!incomingFiles || incomingFiles.length === 0) return;
 
-    // Strict 10-second Batch Deduplication Lock: prevents duplicate uploads from multi-fire events
+    if (isExecutingExtensionImportRef.current || isProcessing) {
+      console.log("[LabelFlow] Skipping duplicate extension import trigger while processing is active.");
+      return;
+    }
+
+    // Strict 20-second Batch Deduplication Lock: prevents duplicate uploads from multi-fire events
     const batchHash = incomingFiles.map((f) => `${f.name}_${f.size}`).sort().join("|");
     const now = Date.now();
-    if (batchHash === lastExtensionImportRef.current.hash && now - lastExtensionImportRef.current.timestamp < 10000) {
+    if (batchHash === lastExtensionImportRef.current.hash && now - lastExtensionImportRef.current.timestamp < 20000) {
       console.log("[LabelFlow] Skipping duplicate extension import batch:", batchHash);
       return;
     }
     lastExtensionImportRef.current = { hash: batchHash, timestamp: now };
+    isExecutingExtensionImportRef.current = true;
 
-    setErrorMessage(null);
-    setProcessingResult(null);
+    try {
+      setErrorMessage(null);
+      setProcessingResult(null);
 
-    const newAdditions: UploadedFileItem[] = incomingFiles.map((file) => ({
-      id: generateFileId(),
-      file,
-      name: file.name,
-      size: file.size,
-      formattedSize: formatBytes(file.size),
-      status: "ready",
-      pageCount: undefined,
-    }));
+      const newAdditions: UploadedFileItem[] = incomingFiles.map((file) => ({
+        id: generateFileId(),
+        file,
+        name: file.name,
+        size: file.size,
+        formattedSize: formatBytes(file.size),
+        status: "ready",
+        pageCount: undefined,
+      }));
 
-    setFiles(newAdditions);
+      setFiles(newAdditions);
 
-    const freshConfig: ProcessingConfig = {
-      ...processingConfig,
-      excluded_main_skus: [],
-      excluded_skus: [],
-      excluded_couriers: [],
-      excluded_order_ids: [],
-    };
-    setProcessingConfig(freshConfig);
+      const freshConfig: ProcessingConfig = {
+        ...processingConfig,
+        excluded_main_skus: [],
+        excluded_skus: [],
+        excluded_couriers: [],
+        excluded_order_ids: [],
+      };
+      setProcessingConfig(freshConfig);
 
-    const el = document.getElementById("generator");
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
+      const el = document.getElementById("generator");
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+
+      await executeProcessing(
+        newAdditions.map((u) => u.file),
+        freshConfig
+      );
+    } finally {
+      setTimeout(() => {
+        isExecutingExtensionImportRef.current = false;
+      }, 5000);
     }
-
-    await executeProcessing(
-      newAdditions.map((u) => u.file),
-      freshConfig
-    );
   };
 
   const handleRemoveFile = (id: string) => {

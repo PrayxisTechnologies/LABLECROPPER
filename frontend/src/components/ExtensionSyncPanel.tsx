@@ -132,7 +132,7 @@ export const ExtensionSyncPanel: React.FC<ExtensionSyncPanelProps> = ({
         } finally {
           setTimeout(() => {
             isImportingRef.current = false;
-          }, 1500);
+          }, 10000);
         }
       }
     };
