@@ -30,6 +30,13 @@ class Settings(BaseSettings):
     STORAGE_DIR: str = "storage"
     JOB_RETENTION_HOURS: int = 24
 
+    # High-Performance Parallel PDF Engine Settings
+    PDF_WORKER_COUNT: Optional[int] = None  # None = auto-detect CPU cores (capped by PDF_MAX_WORKERS)
+    PDF_MAX_WORKERS: int = 4                # Configurable upper limit for worker processes (initially 3-4)
+    PDF_CHUNK_PAGES: int = 24               # Pages per worker chunk (avoids process-per-page overhead)
+    PDF_WORKER_TIMEOUT_SEC: int = 120       # Timeout per chunk task before recovery
+    ENABLE_OCR_FALLBACK: bool = False       # Optional OCR fallback only when PDF has 0 extractable text
+
     # MongoDB Persistent Storage
     MONGODB_URI: str = "mongodb+srv://prayxistechnologies_db_user:3ELAR327CBt6w8Jy@cluster0.lc8hqsq.mongodb.net/labelflow?retryWrites=true&w=majority"
     MONGODB_DATABASE: str = "labelflow"

@@ -37,7 +37,12 @@ const MEESHO_FAQS: FAQItem[] = [
   {
     question: "Are my customer addresses and order details stored or shared?",
     answer:
-      "No. We take seller data privacy seriously. All PDF cropping is performed in temporary volatile memory and automatically purged after generation. We never save, harvest, or share your customer data.",
+      "No. We take seller data privacy seriously. All PDF cropping is performed in ephemeral volatile memory and automatically purged after generation. We never save, harvest, or share your customer data.",
+  },
+  {
+    question: "Meesho label crop kaise kare bina kisi app ke?",
+    answer:
+      "Meesho Supplier Panel se Ready to Ship label PDF download karein aur seedhe upar LabelCropper me drop karein. Tool apne aap TAX INVOICE niche se cut karke 4×6 thermal PDF aur SKU/Valmo sorted batch bana deta hai.",
   },
 ];
 
@@ -335,7 +340,28 @@ export const MeeshoSeoContent: React.FC = () => {
             href="/blogs/meesho-label-cropper-online-free-tool-guide-2026"
             className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
           >
-            <span>Meesho Supplier Panel Cropping Master Guide</span>
+            <span>Meesho Label Crop Kaise Kare (Hinglish Guide)</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/blogs/thermal-barcode-blurry-dpi-fix-meesho-flipkart"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Fix Blurry Meesho 4×6 Barcodes (DPI Checklist)</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/sku-courier-label-sorter"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Valmo &amp; Shadowfax Courier Label Sorter</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/warehouse-picklist-generator"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Meesho SKU Warehouse Picklist CSV Generator</span>
             <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
           </Link>
         </div>

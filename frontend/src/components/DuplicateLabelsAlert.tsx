@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState } from "react";
+import React, { useEffect, useState } from "react";
 import { DuplicateLabelItem } from "@/lib/types";
 
 interface DuplicateLabelsAlertProps {
@@ -8,6 +8,7 @@ interface DuplicateLabelsAlertProps {
   allLabelsDuplicate?: boolean;
   excludedDuplicatesCount?: number;
   totalLabelsGenerated?: number;
+  totalBatchLabels?: number;
   onExcludeAllDuplicates: () => void;
   onExcludeSelectedDuplicates: (orderIds: string[]) => void;
   onResetBatch: () => void;
@@ -19,6 +20,7 @@ export const DuplicateLabelsAlert: React.FC<DuplicateLabelsAlertProps> = ({
   allLabelsDuplicate = false,
   excludedDuplicatesCount = 0,
   totalLabelsGenerated = 0,
+  totalBatchLabels,
   onExcludeAllDuplicates,
   onExcludeSelectedDuplicates,
   onResetBatch,
@@ -32,6 +34,11 @@ export const DuplicateLabelsAlert: React.FC<DuplicateLabelsAlertProps> = ({
   const [selectedIds, setSelectedIds] = useState<string[]>(() =>
     duplicateLabels.map((d) => d.order_id || d.wbl_id || "")
   );
+
+  useEffect(() => {
+    setSelectedIds(duplicateLabels.map((d) => d.order_id || d.wbl_id || ""));
+    setIsDismissed(false);
+  }, [duplicateLabels]);
 
   // If user dismissed this warning during the current batch, don't show the warning banner
   if (isDismissed && duplicateLabels.length > 0) {
@@ -83,7 +90,10 @@ export const DuplicateLabelsAlert: React.FC<DuplicateLabelsAlertProps> = ({
   const firstDup = duplicateLabels[0];
   const previousFileDisplay = firstDup.previous_filename || "a previous batch";
 
-  const totalCalculated = totalLabelsGenerated + duplicateLabels.length;
+  const totalCalculated =
+    totalBatchLabels && totalBatchLabels > 0
+      ? totalBatchLabels
+      : Math.max(duplicateLabels.length, totalLabelsGenerated + excludedDuplicatesCount);
 
   const handleToggleSelectId = (id: string) => {
     setSelectedIds((prev) =>
@@ -193,7 +203,7 @@ export const DuplicateLabelsAlert: React.FC<DuplicateLabelsAlertProps> = ({
                     ⚠️ {duplicateLabels.length} Duplicate Label(s) Found ({duplicateLabels.length} of {totalCalculated} already printed)
                   </span>
                   <span className="text-[10px] px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-500/30 font-bold">
-                    Previously Cropped
+                    Already Printed
                   </span>
                 </div>
                 <p className="text-[11px] text-amber-900/80 dark:text-amber-200/80 leading-relaxed max-w-2xl">

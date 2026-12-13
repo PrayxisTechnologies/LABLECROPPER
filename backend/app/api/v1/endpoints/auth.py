@@ -1,10 +1,11 @@
 """Authentication endpoints for user registration, login, logout, and settings."""
 
+import re
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 from fastapi import APIRouter, Depends, HTTPException, Response, status
 
-from app.api.deps import get_current_user
+from app.api.deps import get_current_user, invalidate_user_cache
 from app.core.config import get_settings
 from app.core.logging import logger
 from app.core.security import create_access_token, hash_password, verify_password
@@ -26,6 +27,17 @@ from app.services.google.drive import google_drive_service
 
 router = APIRouter()
 settings = get_settings()
+
+
+async def _find_user_by_email(db: Any, email: str) -> Optional[dict]:
+    """Find user by exact normalized email first, falling back to case-insensitive match."""
+    normalized = email.strip().lower()
+    user = await db.users.find_one({"email": normalized})
+    if user:
+        return user
+    return await db.users.find_one({
+        "email": {"$regex": f"^\\s*{re.escape(normalized)}\\s*$", "$options": "i"}
+    })
 
 
 def _format_user_response(user_doc: dict) -> UserResponse:
@@ -78,8 +90,8 @@ async def register(payload: UserRegisterRequest, response: Response) -> TokenRes
 
     normalized_email = payload.email.strip().lower()
 
-    # Check if email is already taken
-    existing_user = await db.users.find_one({"email": normalized_email})
+    # Check if email is already taken (case-insensitive fallback)
+    existing_user = await _find_user_by_email(db, normalized_email)
     if existing_user:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
@@ -134,7 +146,7 @@ async def login(payload: UserLoginRequest, response: Response) -> TokenResponse:
         )
 
     normalized_email = payload.email.strip().lower()
-    user = await db.users.find_one({"email": normalized_email})
+    user = await _find_user_by_email(db, normalized_email)
 
     # Self-healing for official Prayxis account if user is missing in current DB mode
     if not user and normalized_email in ("prayxistechnologies@gmail.com", "info@prayxis.in"):
@@ -225,7 +237,7 @@ async def verified_email_login(payload: VerifiedEmailLoginRequest, response: Res
         )
 
     normalized_email = payload.email.strip().lower()
-    user = await db.users.find_one({"email": normalized_email})
+    user = await _find_user_by_email(db, normalized_email)
 
     now = datetime.now(timezone.utc)
     if not user:
@@ -283,7 +295,7 @@ async def reset_password(payload: UserResetPasswordRequest):
         )
 
     normalized_email = payload.email.strip().lower()
-    user = await db.users.find_one({"email": normalized_email})
+    user = await _find_user_by_email(db, normalized_email)
     if not user:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -296,6 +308,7 @@ async def reset_password(payload: UserResetPasswordRequest):
         {"_id": user["_id"]},
         {"$set": {"password_hash": hashed_pw, "updated_at": now}},
     )
+    invalidate_user_cache(str(user["_id"]))
 
     logger.info("Password successfully updated for user: %s", normalized_email)
     return {"message": "Password updated successfully. Please sign in with your new password."}
@@ -361,6 +374,7 @@ async def update_settings(
         {"_id": current_user["_id"]},
         {"$set": {"settings": current_settings, "updated_at": now}},
     )
+    invalidate_user_cache(str(current_user["_id"]))
 
     current_user["settings"] = current_settings
     current_user["updated_at"] = now
@@ -449,9 +463,13 @@ async def google_login(payload: GoogleAuthRequest, response: Response) -> TokenR
     normalized_email = google_email.strip().lower()
     now = datetime.now(timezone.utc)
 
-    # Search existing user by google_id or normalized email
+    # Search existing user by google_id or email (case-insensitive fallback)
     user = await db.users.find_one({
-        "$or": [{"google_id": google_sub}, {"email": normalized_email}]
+        "$or": [
+            {"google_id": google_sub},
+            {"email": normalized_email},
+            {"email": {"$regex": f"^\\s*{re.escape(normalized_email)}\\s*$", "$options": "i"}},
+        ]
     })
 
     if user:
@@ -604,6 +622,7 @@ async def link_google_drive(
         {"_id": current_user["_id"]},
         {"$set": {"google_drive": drive_data, "updated_at": now}},
     )
+    invalidate_user_cache(str(current_user["_id"]))
 
     logger.info("Google Drive linked successfully for user %s", current_user["email"])
 
@@ -654,6 +673,7 @@ async def disconnect_google_drive(
             {"_id": current_user["_id"]},
             {"$set": {"google_drive.connected": False, "updated_at": datetime.now(timezone.utc)}},
         )
+        invalidate_user_cache(str(current_user["_id"]))
     return {"message": "Google Drive disconnected successfully."}
 
 

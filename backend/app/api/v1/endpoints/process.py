@@ -6,12 +6,12 @@ import re
 from pathlib import Path
 from typing import List, Optional
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile, status
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 import fitz  # PyMuPDF
 
 from app.api.deps import get_optional_current_user
 from app.core.config import get_settings
-from app.core.errors import MaxFilesExceededException
+from app.core.errors import LabelFlowException, MaxFilesExceededException
 from app.core.logging import logger
 from app.db.mongodb import get_db
 from app.schemas.processing import (
@@ -33,6 +33,7 @@ from app.services.pdf.inspector import (
     RE_SHIPPING_INDICATORS,
     RE_TAX_INVOICE_HEADER,
 )
+from app.services.pdf.job_tracker import job_progress_tracker
 from app.services.pdf.processor import batch_processor
 from app.services.pdf.validator import pdf_validator_service
 from app.services.picklist.generator import picklist_generator_service
@@ -120,13 +121,16 @@ async def inspect_uploaded_labels(
             top_header_clip = fitz.Rect(0, 0, p_rect.width, min(p_rect.height, 180.0))
             top_header_text = page.get_text("text", clip=top_header_clip).strip()
 
+            sd_sku_hint: Optional[str] = None
+            sd_qty_hint: int = 1
             # Check Marketplace-specific layouts FIRST so Snapdeal/Flipkart are never chopped as Meesho
             if pdf_inspector.is_snapdeal_label(top_header_text, full_raw_text):
                 mp_name = "Snapdeal"
                 sd_rect = pdf_inspector.detect_snapdeal_label_rect(page, p_rect.width, p_rect.height)
-                page_text = page.get_text("text", clip=sd_rect)
+                page_text = page.get_text("text", clip=sd_rect, sort=True)
                 if not page_text.strip() or len(page_text.strip()) < 30:
-                    page_text = full_raw_text
+                    page_text = page.get_text("text", sort=True) or full_raw_text
+                sd_sku_hint, sd_qty_hint = pdf_inspector.extract_snapdeal_product_details(page, sd_rect)
                 header_sample = page_text[:1200]
             elif pdf_inspector.is_flipkart_label(top_header_text, full_raw_text):
                 mp_name = "Flipkart"
@@ -171,12 +175,21 @@ async def inspect_uploaded_labels(
             courier, _ = courier_sorter_service.detect_courier(
                 text=page_text,
                 header_text=header_sample,
+                marketplace=mp_name,
             )
             courier_counts[courier] = courier_counts.get(courier, 0) + 1
             marketplace_counts[mp_name] = marketplace_counts.get(mp_name, 0) + 1
 
             # High-speed SKU extraction
             sku_items, order_id = picklist_generator_service.extract_skus(page_text)
+            if sd_sku_hint:
+                sku_items = [
+                    ExtractedSKU(
+                        sku=sd_sku_hint,
+                        quantity=sd_qty_hint,
+                        order_id=order_id,
+                    )
+                ]
             if sku_engine:
                 raw_cand = sku_items[0].sku if sku_items else None
                 matched_sku, match_type, conf, _, _ = sku_engine.match_label_text(
@@ -192,7 +205,10 @@ async def inspect_uploaded_labels(
                         match_type=match_type,
                         confidence=conf,
                     )
-                    sku_items = [intel_sku]
+                    if len(sku_items) > 1:
+                        sku_items[0] = intel_sku
+                    else:
+                        sku_items = [intel_sku]
 
             raw_label_items.append({
                 "courier": courier,
@@ -384,12 +400,189 @@ async def process_labels(
             recent_job_ids=_parse_exclusion_list(recent_job_ids),
         )
         return result
+    except LabelFlowException:
+        raise
     except Exception as exc:
         logger.error("Batch processing failed with error: %s", str(exc), exc_info=True)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
             detail=f"Label processing failed: {str(exc)}",
         )
+
+
+@router.post(
+    "/labels/process-async",
+    status_code=status.HTTP_202_ACCEPTED,
+    summary="Start Background PDF Processing Job with Live SSE Progress",
+    description="Validates uploaded PDFs, schedules multi-process background processing, and immediately returns job_id + SSE URL.",
+)
+async def process_labels_async(
+    files: List[UploadFile] = File(..., description="One or more shipping label PDF documents"),
+    output_format: LabelOutputFormat = Form(default=LabelOutputFormat.THERMAL_4X6),
+    sort_by: SortCriterion = Form(default=SortCriterion.SKU_COURIER),
+    remove_invoice: bool = Form(default=True),
+    enable_sku_picklist: bool = Form(default=False),
+    excluded_main_skus: Optional[str] = Form(default=None),
+    excluded_skus: Optional[str] = Form(default=None),
+    excluded_couriers: Optional[str] = Form(default=None),
+    excluded_order_ids: Optional[str] = Form(default=None),
+    excluded_marketplaces: Optional[str] = Form(default=None),
+    smart_sku_detection: bool = Form(default=False),
+    recent_job_ids: Optional[str] = Form(default=None),
+    marketplace: Optional[str] = Form(default=None),
+    current_user: Optional[dict] = Depends(get_optional_current_user),
+):
+    """Queue PDF processing job in background and return live SSE stream endpoint."""
+    settings = get_settings()
+    if not files:
+        raise HTTPException(status_code=400, detail="No PDF files provided in the processing request.")
+    if settings.MAX_UPLOAD_FILES > 0 and len(files) > settings.MAX_UPLOAD_FILES:
+        raise MaxFilesExceededException(max_files=settings.MAX_UPLOAD_FILES, received_count=len(files))
+
+    config = ProcessingConfig(
+        output_format=output_format,
+        sort_by=sort_by,
+        remove_invoice=remove_invoice,
+        enable_sku_picklist=enable_sku_picklist,
+        excluded_main_skus=_parse_exclusion_list(excluded_main_skus),
+        excluded_skus=_parse_exclusion_list(excluded_skus),
+        excluded_couriers=_parse_exclusion_list(excluded_couriers),
+        excluded_order_ids=_parse_exclusion_list(excluded_order_ids),
+        excluded_marketplaces=_parse_exclusion_list(excluded_marketplaces),
+        smart_sku_detection=smart_sku_detection,
+    )
+
+    user_skus = None
+    user_decisions = None
+    user_id = None
+    if current_user:
+        user_id = str(current_user["_id"])
+        db = get_db()
+        if db is not None:
+            from app.api.v1.endpoints.skus import _get_user_clauses
+            user_clauses = _get_user_clauses(user_id, current_user.get("email"))
+            try:
+                user_skus, user_decisions = await asyncio.wait_for(
+                    asyncio.gather(
+                        db.user_skus.find({
+                            "$or": user_clauses,
+                            "is_active": {"$ne": False},
+                        }).to_list(length=1000),
+                        db.sku_decisions.find({"$or": user_clauses}).to_list(length=500),
+                    ),
+                    timeout=1.5,
+                )
+            except Exception:
+                user_skus, user_decisions = [], []
+
+    jid, job_dir, valid_file_specs, init_warnings, total_input_pages, upload_ms = await batch_processor.stage_uploaded_files(
+        files=files,
+    )
+    orig_filenames = [f.filename for f in files if f.filename]
+    total_uploaded_files = len(files)
+
+    async def _run_bg_job() -> None:
+        try:
+            await batch_processor.process_staged_batch(
+                job_id=jid,
+                job_dir=job_dir,
+                valid_file_specs=valid_file_specs,
+                init_warnings=init_warnings,
+                total_input_pages=total_input_pages,
+                total_uploaded_files=total_uploaded_files,
+                original_filenames=orig_filenames,
+                config=config,
+                user_skus=user_skus,
+                user_decisions=user_decisions,
+                user_id=user_id,
+                marketplace=marketplace,
+                upload_validate_ms=upload_ms,
+                use_parallel=True,
+            )
+        except Exception as bg_err:
+            logger.error("Background job %s failed: %s", jid, str(bg_err), exc_info=True)
+
+    asyncio.create_task(_run_bg_job())
+
+    api_prefix = settings.API_V1_PREFIX
+    return {
+        "job_id": jid,
+        "status": "queued",
+        "total_files": total_uploaded_files,
+        "total_pages": total_input_pages,
+        "events_url": f"{api_prefix}/labels/jobs/{jid}/events",
+        "progress_url": f"{api_prefix}/labels/jobs/{jid}/progress",
+        "status_url": f"{api_prefix}/labels/jobs/{jid}/status",
+        "preview_partial_url": f"{api_prefix}/labels/jobs/{jid}/preview/partial",
+    }
+
+
+@router.get(
+    "/labels/jobs/{job_id}/events",
+    summary="Stream Real-Time Job Progress (SSE)",
+    description="Server-Sent Events stream reporting real stage, processed pages, percentage, elapsed time, and ETA.",
+)
+async def stream_job_progress_events(job_id: str):
+    """Stream live processing events for job_id using Server-Sent Events."""
+    job_dir = _safe_job_path(job_id)
+    return StreamingResponse(
+        job_progress_tracker.stream_events(job_id, job_dir=job_dir),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "Connection": "keep-alive",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@router.get(
+    "/labels/jobs/{job_id}/progress",
+    summary="Get Current Job Progress Snapshot",
+)
+async def get_job_progress_snapshot(job_id: str):
+    """Return latest progress snapshot JSON (useful fallback if SSE disconnects)."""
+    job_dir = _safe_job_path(job_id)
+    state = job_progress_tracker.get_state(job_id)
+    if state is not None:
+        return state.to_payload()
+    prog_file = job_dir / "progress.json"
+    if prog_file.exists():
+        return json.loads(prog_file.read_text(encoding="utf-8"))
+    report_file = job_dir / "processing_report.json"
+    if report_file.exists():
+        rep = json.loads(report_file.read_text(encoding="utf-8"))
+        return {
+            "job_id": job_id,
+            "stage": "Completed",
+            "processed_pages": rep.get("total_input_pages", 0),
+            "total_pages": rep.get("total_input_pages", 0),
+            "percent": 100.0,
+            "elapsed_seconds": 0.0,
+            "eta_seconds": 0.0,
+            "preview_ready": True,
+            "result_ready": True,
+        }
+    raise HTTPException(status_code=404, detail=f"Progress for job '{job_id}' not found.")
+
+
+@router.get(
+    "/labels/jobs/{job_id}/preview/partial",
+    summary="View Progressive Partial PDF Preview",
+    description="Serves final PDF if ready, or the first completed cropped worker chunk PDF immediately.",
+)
+async def view_partial_job_pdf(job_id: str):
+    """Serve earliest available cropped PDF output while batch processing runs."""
+    final_path = _safe_job_path(job_id, "labels_thermal_4x6.pdf")
+    partial_path = _safe_job_path(job_id, "preview_chunk.pdf")
+    target = final_path if final_path.exists() else (partial_path if partial_path.exists() else None)
+    if target is None:
+        raise HTTPException(status_code=404, detail="Preview chunk not ready yet.")
+    return FileResponse(
+        path=str(target),
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'inline; filename="preview_{job_id}.pdf"'},
+    )
 
 
 def _safe_job_path(job_id: str, filename: Optional[str] = None) -> Path:

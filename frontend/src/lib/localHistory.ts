@@ -19,6 +19,8 @@ export interface LocalProcessingItem {
   type_badge: string; // "Label Only" or "Full Label"
   download_url: string;
   view_url: string;
+  is_printed?: boolean;
+  printed_at?: number;
 }
 
 const LOCAL_HISTORY_STORAGE_KEY = "labelflow_local_history_48h";
@@ -184,6 +186,24 @@ export function emptyLocalTrash(): void {
   } catch {}
 }
 
+export function markLocalJobPrinted(jobId: string): LocalProcessingItem[] {
+  if (typeof window === "undefined") return [];
+
+  try {
+    const current = getLocalProcessingHistory();
+    const now = Date.now();
+    const updated = current.map((item) =>
+      item.job_id === jobId
+        ? { ...item, is_printed: true, printed_at: now }
+        : item
+    );
+    localStorage.setItem(LOCAL_HISTORY_STORAGE_KEY, JSON.stringify(updated));
+    return updated;
+  } catch {
+    return [];
+  }
+}
+
 /**
  * Wipe all local history from localStorage.
  */
@@ -223,7 +243,7 @@ export function syncServerJobsToLocalHistory(
     const trashedIds = new Set(currentTrash.map((t) => t.job_id));
 
     // Purge any trashed jobs from the active map immediately
-    for (const tId of trashedIds) {
+    for (const tId of Array.from(trashedIds)) {
       map.delete(tId);
     }
 
@@ -260,6 +280,7 @@ export function syncServerJobsToLocalHistory(
         type_badge: existing?.type_badge || "Label Only",
         download_url: existing?.download_url || getDownloadPdfUrl(job.job_id),
         view_url: existing?.view_url || getViewPdfUrl(job.job_id),
+        is_printed: (job as any).is_printed !== undefined ? Boolean((job as any).is_printed) : existing?.is_printed,
       };
 
       map.set(job.job_id, item);

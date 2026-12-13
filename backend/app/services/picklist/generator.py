@@ -55,8 +55,8 @@ def get_main_sku_group(
         except Exception:
             pass
 
-    # 2. Second Priority: Match against user's saved SKUs (Exact match first, then longest phrase)
-    if user_skus:
+    # 2. Second Priority: Match against user's saved SKUs (skip if sku_engine already ran its identical index!)
+    if user_skus and sku_engine is None:
         sku_clean_upper = sku_clean.upper()
         sku_clean_compact = re.sub(r"[\s_\-\.\/]+", "", sku_clean_upper)
         sku_clean_subtokens = set(t.upper() for t in re.findall(r"[A-Za-z]+|\d+", sku_clean))
@@ -152,8 +152,8 @@ COMPILED_SKU_PATTERNS = [
 ]
 
 COMPILED_QTY_PATTERNS = [
-    re.compile(r"\b(?:Qty|Quantity)\s*[:\-#]\s*(\d+)", re.I),
-    re.compile(r"\bQ\s*[:\-]\s*(\d+)", re.I),
+    re.compile(r"\b(?:Net\s*Qty|Net\s*Quantity|Total\s*Qty|Total\s*Quantity|Qty|Quantity)\s*[:\-#]?\s*(\d{1,3})\b", re.I),
+    re.compile(r"\bQ\s*[:\-]\s*(\d{1,3})\b", re.I),
 ]
 
 COMPILED_ORDER_PATTERNS = [
@@ -169,15 +169,16 @@ RE_SKU_COLON = re.compile(
     re.I,
 )
 RE_TABLE_MATCH = re.compile(
-    r"\bSKU\b(?:\s+Size)?(?:\s+Qty)?(?:\s+Color)?(?:\s+Order(?:\s*No\.?)?)?[\s\r\n]+([A-Za-z0-9_\-\.\/\s]+?)(?=\s*(?:Size|Qty|Free|One|[SML]\b|XL|XXL|\d{15}|$))",
+    r"\bSKU\b(?:\s+Size)?(?:\s+Qty)?(?:\s+Color)?(?:\s+Order(?:\s*No\.?)?)?[\s\r\n]+([A-Za-z0-9_\-\.\/\s]+?)(?=\s*(?:Size|Qty|Free\s*Size|One\s*Size|\b[SML]\b|\bXL\b|\bXXL\b|\bXXXL\b|\bNA\b|\d{15}|$))",
     re.I,
 )
 RE_KNOWN_PATTERN = re.compile(
     r"\b((?:Po\d+Green|Po10Green|rspk\d+brown|rspk10brown)[A-Za-z0-9_\-]*)\b",
     re.I,
 )
-RE_MEESHO_SUBORDER = re.compile(r"\b(\d{16,22}_\d+)\b")
-RE_FLIPKART_ORDER = re.compile(r"\b(OD\d{16,22})\b", re.I)
+RE_MEESHO_SUBORDER = re.compile(r"\b(\d{14,22}_\d+)\b")
+RE_FLIPKART_ORDER = re.compile(r"\b(OD\s*[\-_]?\s*\d{12,24})\b", re.I)
+RE_AMAZON_ORDER = re.compile(r"\b(\d{3}-\d{7}-\d{7})\b")
 RE_ORDER_NO_COLUMN = re.compile(
     r"\bOrder\s*No\.?[\s\r\n]+(?:[^\n\r]*[\r\n]+){0,6}?(\d{15,22}(?:_\d+)?)\b",
     re.I,
@@ -196,6 +197,8 @@ EXCLUDED_SKU_WORDS: Set[str] = {
     "TAX INVOICE", "ORIGINAL", "ORIGINAL FOR RECIPIENT", "GSTIN", "SELLER GSTIN",
     "SELLER ADDRESS", "DELIVERY ADDRESS", "CUSTOMER ADDRESS", "ADDRESS",
     "PRICE", "RATE", "TOTAL INCLUSIVE OF TAXES", "IGST", "CGST", "SGST",
+    "CASH TO BE COLLECTED", "CASH TO COLLECT", "AMOUNT TO BE COLLECTED",
+    "COLLECT CASH ON DELIVERY", "TOTAL ITEMS",
     
     # Couriers & Logistics
     "DELHIVERY", "SHADOWFAX", "XPRESSBEES", "EKART", "VALMO", "ECOM EXPRESS",
@@ -211,9 +214,26 @@ EXCLUDED_SKU_WORDS: Set[str] = {
     "CITY/STATE", "PIN", "PINCODE", "DATE", "PKD", "WEIGHT", "DIMENSIONS",
 }
 
+RE_CURRENCY_OR_NUMERIC = re.compile(
+    r"^(?:rs\.?|inr|₹)?\s*[\d,]+(?:\.\d+)?\s*(?:rs\.?|inr|/-)?$",
+    re.I,
+)
+
+
+def is_numeric_or_amount(val: str) -> bool:
+    """Return True if value is a plain integer, decimal amount (e.g. 229.0), or currency string."""
+    s = (val or "").strip()
+    if not s:
+        return True
+    if RE_CURRENCY_OR_NUMERIC.match(s):
+        return True
+    if re.fullmatch(r"[\d\.,\s]+", s):
+        return True
+    return False
+
 
 def is_valid_sku_candidate(cand: str) -> bool:
-    """Validate whether candidate string is a real product SKU and not dummy text, truncated title, or a header."""
+    """Validate whether candidate string is a real product SKU and not dummy text, truncated title, price, or a header."""
     if not cand:
         return False
     raw_str = cand.strip()
@@ -223,10 +243,61 @@ def is_valid_sku_candidate(cand: str) -> bool:
     cleaned = raw_str.strip(":,-#/|.")
     if len(cleaned) < 2 or cleaned.isdigit():
         return False
+    if is_numeric_or_amount(cleaned):
+        return False
     upper = cleaned.upper()
     if upper in EXCLUDED_SKU_WORDS:
         return False
     return True
+
+
+def select_snapdeal_sku_from_lines(table_lines: List[str]) -> Optional[str]:
+    """Select the genuine Seller SKU from Snapdeal PRODUCT NAME table lines.
+
+    In Snapdeal labels, line 1 under PRODUCT NAME is the product title (often truncated with '..'),
+    and the 2nd line (or bottom line) is the Seller SKU (e.g. 'rospack.pck10.blue04').
+    """
+    clean_lines: List[str] = []
+    for raw in table_lines:
+        ln = (raw or "").strip()
+        if not ln:
+            continue
+        header_check = ln.strip(":,-#/|.").upper()
+        if header_check in ("QUANTITY", "QTY", "PRODUCT NAME", "PRODUCT", "PRODUCTNAME"):
+            continue
+        if is_numeric_or_amount(ln):
+            continue
+        if re.search(
+            r"\b(amount\s*already\s*paid|cash\s*to\s*be\s*collected|cash\s*to\s*collect|collect\s*cash|amount\s*to\s*be\s*collected|seller\s*address|seller\s*gstin|snapdeal\s*reference|snapdeal\s*does\s*not|slp\d|help\?|need\s*help)\b",
+            ln,
+            re.I,
+        ):
+            continue
+        clean_lines.append(ln)
+
+    if not clean_lines:
+        return None
+
+    def _is_sku_like(val: str) -> bool:
+        return bool(re.search(r"[A-Za-z]", val) and re.search(r"[A-Za-z0-9]+[\.\-_][A-Za-z0-9]+", val))
+
+    # Prioritize line 2 onwards (since line 1 is always Product Title in Snapdeal PRODUCT NAME cell)
+    if len(clean_lines) >= 2:
+        later_valid = [l for l in clean_lines[1:] if is_valid_sku_candidate(l)]
+        if later_valid:
+            sku_like = [l for l in later_valid if _is_sku_like(l)]
+            return sku_like[-1] if sku_like else later_valid[-1]
+
+    non_truncated = [l for l in clean_lines if is_valid_sku_candidate(l)]
+    if non_truncated:
+        sku_like = [l for l in non_truncated if _is_sku_like(l)]
+        return sku_like[-1] if sku_like else non_truncated[-1]
+
+    # Last-resort fallback if even line 2 had trailing dots
+    target = clean_lines[-1].rstrip(".")
+    if is_valid_sku_candidate(target):
+        return target
+    return None
 
 
 class PicklistGeneratorService:
@@ -249,13 +320,19 @@ class PicklistGeneratorService:
         # 1. Highest Priority: Meesho standard sub-order ID with underscore suffix (e.g. 345571562743113728_1)
         suborder_match = RE_MEESHO_SUBORDER.search(text)
         if suborder_match:
-            order_id = suborder_match.group(1).strip()
+            order_id = re.sub(r"\s+", "", suborder_match.group(1)).strip()
 
         # 1b. Flipkart Order ID (e.g. OD438987223169162400)
         if not order_id:
             fk_order = RE_FLIPKART_ORDER.search(text)
             if fk_order:
-                order_id = fk_order.group(1).strip()
+                order_id = re.sub(r"[\s\-_]+", "", fk_order.group(1)).strip().upper()
+
+        # 1c. Amazon Order ID (e.g. 402-1234567-1234567)
+        if not order_id:
+            amz_order = RE_AMAZON_ORDER.search(text)
+            if amz_order:
+                order_id = amz_order.group(1).strip()
 
         # 2. Priority: Order No. column lookup in label table
         if not order_id:
@@ -271,7 +348,8 @@ class PicklistGeneratorService:
                 match = pattern.search(text)
                 if match:
                     cand = match.group(1).strip()
-                    if not known_wbl_id or cand != known_wbl_id:
+                    # Reject pure words like "SELLER", "NA", "DATE" — genuine order IDs contain >= 4 digits
+                    if sum(c.isdigit() for c in cand) >= 4 and (not known_wbl_id or cand != known_wbl_id):
                         order_id = cand
                         break
 
@@ -306,106 +384,27 @@ class PicklistGeneratorService:
 
         # 1. Line-by-line inspection (most accurate when newlines exist)
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+        is_snapdeal_text = bool(
+            re.search(r"\bPRODUCT\s*NAME\b", text, re.I)
+            and re.search(
+                r"\b(snapdeal|slp\d{8,16}|amount\s*already\s*paid|cash\s*to\s*be\s*collected)\b",
+                text,
+                re.I,
+            )
+        )
+
         for idx, line in enumerate(lines):
-            if RE_SKU_WORD.search(line):
-                # Case A: SKU is followed by a colon/code on same line (e.g. SKU: BLU_KURTI_XL)
-                same_match = RE_SKU_COLON.search(line)
-                if same_match:
-                    add_candidate(same_match.group(1))
-                # Case B1: Flipkart / Shopsy SKU table (SKU ID | Description | QTY)
-                elif re.search(r"\bSKU\s*ID\b", line, re.I) or ("description" in line.lower() and "qty" in line.lower()):
-                    row_offset = 1
-                    while idx + row_offset < len(lines):
-                        item_line = lines[idx + row_offset].strip()
-                        if re.search(r"\b(not\s*for\s*resale|printed\s*at|tax\s*invoice|sold\s*by|gstin)\b", item_line, re.I):
-                            break
-                        if item_line.startswith("FMP") or item_line.startswith("OD"):
-                            break
-
-                        item_qty = 1
-                        sku_cand = ""
-                        has_serial = bool(re.match(r"^\d+[\.\s|]+", item_line))
-
-                        if "|" in item_line:
-                            parts = [p.strip() for p in item_line.split("|")]
-                            # Format 1: Serial | SKU ID | Description | QTY (e.g. "1 | Green 0193 | Rospack Daily... | 1")
-                            if parts[0].isdigit() and len(parts) >= 2:
-                                cand = parts[1].strip()
-                                if is_valid_sku_candidate(cand):
-                                    sku_cand = cand
-                                    if len(parts) >= 4 and parts[3].isdigit():
-                                        item_qty = max(1, int(parts[3]))
-                                    elif len(parts) >= 3 and parts[2].isdigit():
-                                        item_qty = max(1, int(parts[2]))
-                            elif has_serial:
-                                # Format 2: Serial+SKU | Description | QTY (e.g. "1 Rospack.pck10.AB040 | ROSPACK... | 1")
-                                cand = re.sub(r"^\d+[\.\s]+", "", parts[0]).strip()
-                                if is_valid_sku_candidate(cand):
-                                    sku_cand = cand
-                                    if len(parts) >= 3 and parts[2].isdigit():
-                                        item_qty = max(1, int(parts[2]))
-                                    else:
-                                        q_match = re.search(r"\b(\d{1,3})\s*$", item_line)
-                                        if q_match:
-                                            item_qty = max(1, int(q_match.group(1)))
-                        elif has_serial:
-                            m_serial = re.match(r"^\d+[\.\s]+([A-Za-z0-9_\-]+(?:\s+[A-Za-z0-9_\-]+)?)\s+(.+)", item_line)
-                            if m_serial:
-                                cand = m_serial.group(1).strip()
-                                if is_valid_sku_candidate(cand):
-                                    sku_cand = cand
-                                    q_match = re.search(r"\b(\d{1,3})\s*$", item_line)
-                                    if q_match:
-                                        item_qty = max(1, int(q_match.group(1)))
-
-                        # Description wrapping lines (like "Imperial Royal Perfume" or "Luxury Heritage")
-                        # do not have a serial number and will be safely ignored (never turned into fake SKUs!)
-                        if sku_cand and is_valid_sku_candidate(sku_cand):
-                            add_candidate(sku_cand, item_qty)
-                        row_offset += 1
-                # Case B2: Standard Meesho table header (SKU Size Qty Color Order No.)
-                elif idx + 1 < len(lines):
-                    next_line = lines[idx + 1]
-
-                    # Extract order ID if present in this line
-                    order_match = re.search(r"\b(\d{15,22}(?:_\d+)?)\b", next_line)
-                    if order_match:
-                        order_id = order_match.group(1)
-
-                    # Extract quantity if present
-                    item_qty = quantity
-                    qty_m = re.search(r"\b(?:Qty|Q)?\s*[:\-]?\s*(\d{1,3})\b", next_line, re.I)
-                    if qty_m:
-                        try:
-                            item_qty = max(1, int(qty_m.group(1)))
-                        except ValueError:
-                            pass
-
-                    # Extract full real SKU string before Size / Qty / Color / Order
-                    # e.g. 'Rospack 80ml 074 Free Size 1 NA 344906827252171584_1' -> 'Rospack 80ml 074'
-                    sku_candidate = re.split(
-                        r"\s+(?:Free\s*Size|One\s*Size|Size\b|\b[SML]\b|\bXL\b|\bXXL\b|\bXXXL\b|\bNA\b|\d+\s*(?:NA|\d{15}))",
-                        next_line,
-                        flags=re.I,
-                    )[0].strip()
-
-                    if sku_candidate and is_valid_sku_candidate(sku_candidate):
-                        add_candidate(sku_candidate, item_qty)
-                    else:
-                        parts = next_line.split()
-                        if parts and is_valid_sku_candidate(parts[0]):
-                            add_candidate(parts[0], item_qty)
             # Case B3: Snapdeal table header (PRODUCT NAME ... QUANTITY)
-            elif re.search(r"\bPRODUCT\s*NAME\b", line, re.I):
+            if re.search(r"\bPRODUCT\s*NAME\b|\bPRODUCTNAME\b", line, re.I):
                 row_offset = 1
                 table_lines: List[str] = []
                 detected_qty = quantity
 
-                while idx + row_offset < len(lines) and row_offset <= 10:
+                while idx + row_offset < len(lines) and row_offset <= 25:
                     item_line = lines[idx + row_offset].strip()
                     # Stop boundary when table ends
                     if re.search(
-                        r"\b(amount\s*already\s*paid|collect\s*cash|seller\s*address|seller\s*gstin|snapdeal\s*reference|slp\d|help\?|need\s*help)\b",
+                        r"\b(amount\s*already\s*paid|cash\s*to\s*be\s*collected|cash\s*to\s*collect|collect\s*cash|amount\s*to\s*be\s*collected|seller\s*address|seller\s*gstin|snapdeal\s*reference|snapdeal\s*does\s*not|slp\d|help\?|need\s*help)\b",
                         item_line,
                         re.I,
                     ):
@@ -413,22 +412,25 @@ class PicklistGeneratorService:
 
                     # Header words repeat (e.g. QUANTITY) -> skip
                     clean_header_check = item_line.strip(":,-#/|.").upper()
-                    if clean_header_check in ("QUANTITY", "QTY", "PRODUCT NAME", "PRODUCT"):
+                    if clean_header_check in ("QUANTITY", "QTY", "PRODUCT NAME", "PRODUCT", "PRODUCTNAME"):
                         row_offset += 1
                         continue
 
-                    # If line is pure integer number (e.g. "1"), it is the quantity column!
-                    if item_line.isdigit():
-                        try:
-                            detected_qty = max(1, int(item_line))
-                        except ValueError:
-                            pass
+                    # If line is pure integer or decimal/currency (e.g. "1" or "229.0"), never treat as SKU
+                    if is_numeric_or_amount(item_line):
+                        if item_line.isdigit():
+                            try:
+                                val = int(item_line)
+                                if 1 <= val <= 99:
+                                    detected_qty = val
+                            except ValueError:
+                                pass
                         row_offset += 1
                         continue
 
                     # If line ends with quantity, e.g. "rospack.pck10.brown05 1"
-                    q_match = re.search(r"\s+(\d{1,3})\s*$", item_line)
-                    if q_match:
+                    q_match = re.search(r"\s+(\d{1,2})\s*$", item_line)
+                    if q_match and not re.search(r"\s+0\d+\s*$", item_line):
                         try:
                             detected_qty = max(1, int(q_match.group(1)))
                             item_line = item_line[:q_match.start()].strip()
@@ -440,35 +442,173 @@ class PicklistGeneratorService:
 
                     row_offset += 1
 
-                # In Snapdeal labels:
-                # Under "PRODUCT NAME", the structure is:
-                # - Line 1: Product title/description (often truncated with '..', e.g. "Rospack Eau De Parfu..")
-                # - Line 2 (niche wala): The actual Seller SKU code (e.g. "rospack.pck10.brown05")!
-                if table_lines:
-                    # Filter out truncated title lines ending with '..'
-                    non_truncated = [
-                        l for l in table_lines
-                        if not l.strip().endswith("..") and is_valid_sku_candidate(l)
-                    ]
+                chosen_sku = select_snapdeal_sku_from_lines(table_lines)
+                if chosen_sku and is_valid_sku_candidate(chosen_sku):
+                    add_candidate(chosen_sku, detected_qty)
+                    break
 
-                    chosen_sku = ""
-                    # 1st Priority: Look for line with SKU characteristics (contains dots, hyphens, underscores, or alphanumeric pattern)
-                    # e.g. "rospack.pck10.brown05"
-                    sku_like = [
-                        l for l in non_truncated
-                        if re.search(r"[A-Za-z0-9]+[\.\-_][A-Za-z0-9]+", l)
-                    ]
-                    if sku_like:
-                        chosen_sku = sku_like[-1]  # Take the bottom-most matching SKU line
-                    elif non_truncated:
-                        chosen_sku = non_truncated[-1]  # The bottom line (niche wala)
-                    elif table_lines:
-                        last_clean = table_lines[-1].rstrip(".")
-                        if is_valid_sku_candidate(last_clean):
-                            chosen_sku = last_clean
+            elif not is_snapdeal_text and RE_SKU_WORD.search(line):
+                # Case A: SKU is followed by a colon/code on same line (e.g. SKU: BLU_KURTI_XL)
+                same_match = RE_SKU_COLON.search(line)
+                if same_match:
+                    add_candidate(same_match.group(1))
+                # Case B1: Flipkart / Shopsy SKU table (SKU ID | Description | QTY)
+                elif re.search(r"\bSKU\s*ID\b", line, re.I) or ("description" in line.lower() and "qty" in line.lower()):
+                    row_offset = 1
+                    last_fk_item: Optional[ExtractedSKU] = None
+                    while idx + row_offset < len(lines):
+                        item_line = lines[idx + row_offset].strip()
+                        if re.search(r"\b(not\s*for\s*resale|printed\s*at|tax\s*invoice|sold\s*by|gstin)\b", item_line, re.I):
+                            break
+                        if item_line.startswith("FMP") or item_line.startswith("OD"):
+                            break
 
-                    if chosen_sku and is_valid_sku_candidate(chosen_sku):
-                        add_candidate(chosen_sku, detected_qty)
+                        item_qty = 1
+                        explicit_qty_found = False
+                        sku_cand = ""
+                        has_serial = bool(re.match(r"^\d+[\.\s|]+", item_line))
+
+                        if "|" in item_line:
+                            parts = [p.strip() for p in item_line.split("|")]
+                            # Format 1: Serial | SKU ID | Description | QTY (e.g. "1 | Green 0193 | Rospack Daily... | 10")
+                            if parts[0].isdigit() and len(parts) >= 2:
+                                cand = parts[1].strip()
+                                if is_valid_sku_candidate(cand):
+                                    sku_cand = cand
+                                    if len(parts) >= 4 and parts[3].isdigit():
+                                        item_qty = max(1, int(parts[3]))
+                                        explicit_qty_found = True
+                                    elif len(parts) >= 3 and parts[2].isdigit():
+                                        item_qty = max(1, int(parts[2]))
+                                        explicit_qty_found = True
+                            elif has_serial:
+                                # Format 2: Serial+SKU | Description | QTY (e.g. "1 Rospack.pck10.AB040 | ROSPACK... | 10")
+                                cand = re.sub(r"^\d+[\.\s]+", "", parts[0]).strip()
+                                if is_valid_sku_candidate(cand):
+                                    sku_cand = cand
+                                    if len(parts) >= 3 and parts[2].isdigit():
+                                        item_qty = max(1, int(parts[2]))
+                                        explicit_qty_found = True
+                                    else:
+                                        q_match = re.search(r"\b(\d{1,3})\s*$", item_line)
+                                        if q_match:
+                                            item_qty = max(1, int(q_match.group(1)))
+                                            explicit_qty_found = True
+                        elif has_serial:
+                            m_serial = re.match(r"^\d+[\.\s]+([A-Za-z0-9_\-\.]+(?:\s+[A-Za-z0-9_\-\.]+)?)\s+(.+)", item_line)
+                            if m_serial:
+                                cand = m_serial.group(1).strip()
+                                if is_valid_sku_candidate(cand):
+                                    sku_cand = cand
+                                    q_match = re.search(r"\b(\d{1,3})\s*$", item_line)
+                                    if q_match:
+                                        val = max(1, int(q_match.group(1)))
+                                        if val <= 500:
+                                            item_qty = val
+                                            explicit_qty_found = True
+                            else:
+                                # Handle row where only "1 Green 0193" is on the first line and Description/QTY are on next lines
+                                m_only_sku = re.match(r"^\d+[\.\s]+([A-Za-z0-9_\-\.]+(?:\s+[A-Za-z0-9_\-\.]+)?)$", item_line)
+                                if m_only_sku:
+                                    cand = m_only_sku.group(1).strip()
+                                    if is_valid_sku_candidate(cand):
+                                        sku_cand = cand
+                        elif last_fk_item is None and row_offset <= 3:
+                            # Handle Flipkart/Shopsy row printed without pipe separator or leading serial index
+                            cleaned_row = re.sub(r"\s+\d{1,3}\s*$", "", item_line).strip()
+                            row_tokens = cleaned_row.split()
+                            if row_tokens:
+                                first_cand = row_tokens[0].strip()
+                                two_tok = f"{row_tokens[0]} {row_tokens[1]}".strip() if len(row_tokens) >= 2 else ""
+                                if two_tok and re.search(r"\d", two_tok) and is_valid_sku_candidate(two_tok) and len(row_tokens) >= 3:
+                                    sku_cand = two_tok
+                                elif is_valid_sku_candidate(first_cand):
+                                    sku_cand = first_cand
+                                if sku_cand:
+                                    q_match = re.search(r"\b(\d{1,3})\s*$", item_line)
+                                    if q_match:
+                                        val = max(1, int(q_match.group(1)))
+                                        if 1 <= val <= 500:
+                                            item_qty = val
+                                            explicit_qty_found = True
+
+                        if sku_cand and is_valid_sku_candidate(sku_cand):
+                            if not explicit_qty_found and quantity > 1:
+                                item_qty = quantity
+                            add_candidate(sku_cand, item_qty)
+                            if extracted_items:
+                                last_fk_item = extracted_items[-1]
+                        elif last_fk_item is not None and not has_serial:
+                            # Handle standalone QTY column line (e.g. "10") or wrapped description ending with QTY ("... Perfume 10")
+                            net_m = re.search(
+                                r"\b(?:Net\s*Qty|Net\s*Quantity|Total\s*Qty|Total\s*Quantity|Qty|Quantity)\s*[:\-#]?\s*(\d{1,3})\b",
+                                item_line,
+                                re.I,
+                            )
+                            if net_m:
+                                val = max(1, int(net_m.group(1)))
+                                if val <= 500:
+                                    last_fk_item.quantity = val
+                            elif item_line.isdigit():
+                                val = max(1, int(item_line))
+                                if 1 <= val <= 500 and last_fk_item.quantity == 1:
+                                    last_fk_item.quantity = val
+                            else:
+                                q_tail = re.search(r"(?<!\bof\s)\b(\d{1,3})\s*$", item_line, re.I)
+                                if q_tail and last_fk_item.quantity == 1:
+                                    val = max(1, int(q_tail.group(1)))
+                                    if 1 <= val <= 500:
+                                        last_fk_item.quantity = val
+                        row_offset += 1
+
+                    # If single Flipkart SKU row still has qty=1 while label has Net Qty / Total Qty > 1, apply it
+                    if len(extracted_items) == 1 and extracted_items[0].quantity == 1 and quantity > 1:
+                        extracted_items[0].quantity = quantity
+                # Case B2: Standard Meesho table header (SKU Size Qty Color Order No.)
+                else:
+                    # Scan ahead skipping split header-only lines ("Size", "Qty", "Color", "Order No.")
+                    for scan_offset in range(1, 8):
+                        if idx + scan_offset >= len(lines):
+                            break
+                        cand_line = lines[idx + scan_offset].strip()
+                        cand_hdr = cand_line.strip(":,-#/|.").upper()
+                        if cand_hdr in ("SIZE", "QTY", "QUANTITY", "COLOR", "COLOUR", "ORDER", "ORDER NO", "ORDER NO."):
+                            continue
+                        if re.search(r"\b(tax\s*invoice|original\s*for\s*recipient|bill\s*of\s*supply|sold\s*by)\b", cand_line, re.I):
+                            break
+
+                        # Extract order ID if present in this line
+                        order_match = re.search(r"\b(\d{15,22}(?:_\d+)?)\b", cand_line)
+                        if order_match and not order_id:
+                            order_id = order_match.group(1)
+
+                        # Extract full real SKU string before Size / Qty / Color / Order
+                        sku_candidate = re.split(
+                            r"\s+(?:Free\s*Size|One\s*Size|Size\b|\b[SML]\b|\bXL\b|\bXXL\b|\bXXXL\b|\bNA\b|\d+\s*(?:NA|\d{15}))",
+                            cand_line,
+                            flags=re.I,
+                        )[0].strip()
+
+                        after_sku = cand_line[len(sku_candidate):] if sku_candidate and cand_line.startswith(sku_candidate) else cand_line
+                        after_sku_no_order = re.sub(r"\b\d{14,22}(?:_\d+)?\b", "", after_sku)
+                        item_qty = quantity
+                        qty_m = re.search(r"\b(?:Qty|Q)?\s*[:\-]?\s*(\d{1,3})\b", after_sku_no_order, re.I)
+                        if qty_m:
+                            try:
+                                val = max(1, int(qty_m.group(1)))
+                                if val <= 500:
+                                    item_qty = val
+                            except ValueError:
+                                pass
+
+                        if sku_candidate and is_valid_sku_candidate(sku_candidate):
+                            add_candidate(sku_candidate, item_qty)
+                            break
+                        else:
+                            parts = cand_line.split()
+                            if parts and is_valid_sku_candidate(parts[0]):
+                                add_candidate(parts[0], item_qty)
+                                break
 
         # 2. Table regex pattern (works even if lines were space-joined)
         if not extracted_items:
@@ -524,19 +664,35 @@ class PicklistGeneratorService:
             skus: List[ExtractedSKU] = item.get("sku_items") or []
             courier = item.get("courier") or "Unassigned"
             lbl_raw_text = item.get("raw_text") or ""
+            out_page = item.get("output_page_index")
+            try:
+                out_page_int = int(out_page) if out_page is not None else None
+            except (TypeError, ValueError):
+                out_page_int = None
 
             if not skus:
                 m_name = "UNMATCHED"
-                sku_key = "UNMATCHED"
+                ord_ref = (item.get("order_id") or "").strip()
+                has_real_ord = bool(ord_ref and sum(c.isdigit() for c in ord_ref) >= 4)
+                if has_real_ord:
+                    sku_key = f"Order {ord_ref} (SKU not found)"
+                elif out_page_int is not None:
+                    sku_key = f"Label Page {out_page_int} (SKU not found)"
+                else:
+                    sku_key = "SKU Not Detected on Label"
+
                 if sku_key not in sku_map:
                     sku_map[sku_key] = {
                         "quantity": 0,
                         "label_count": 0,
                         "couriers": set(),
+                        "page_numbers": set(),
                     }
                 sku_map[sku_key]["quantity"] += 1
                 sku_map[sku_key]["label_count"] += 1
                 sku_map[sku_key]["couriers"].add(courier)
+                if out_page_int is not None:
+                    sku_map[sku_key]["page_numbers"].add(out_page_int)
 
                 if m_name not in main_groups:
                     main_groups[m_name] = {
@@ -544,12 +700,15 @@ class PicklistGeneratorService:
                         "label_count": 0,
                         "courier_counts": {},
                         "sub_skus": [],
+                        "page_numbers": set(),
                     }
                 main_groups[m_name]["label_count"] += 1
                 main_groups[m_name]["total_quantity"] += 1
                 main_groups[m_name]["courier_counts"][courier] = (
                     main_groups[m_name]["courier_counts"].get(courier, 0) + 1
                 )
+                if out_page_int is not None:
+                    main_groups[m_name]["page_numbers"].add(out_page_int)
                 continue
 
             # Identify primary main SKU category for this label (O(1) memory cached)
@@ -576,11 +735,14 @@ class PicklistGeneratorService:
                     "label_count": 0,
                     "courier_counts": {},
                     "sub_skus": [],
+                    "page_numbers": set(),
                 }
             main_groups[primary_main_sku]["label_count"] += 1
             main_groups[primary_main_sku]["courier_counts"][courier] = (
                 main_groups[primary_main_sku]["courier_counts"].get(courier, 0) + 1
             )
+            if out_page_int is not None:
+                main_groups[primary_main_sku]["page_numbers"].add(out_page_int)
 
             for sku_obj in skus:
                 sku_key = sku_obj.sku
@@ -589,10 +751,13 @@ class PicklistGeneratorService:
                         "quantity": 0,
                         "label_count": 0,
                         "couriers": set(),
+                        "page_numbers": set(),
                     }
                 sku_map[sku_key]["quantity"] += sku_obj.quantity
                 sku_map[sku_key]["label_count"] += 1
                 sku_map[sku_key]["couriers"].add(courier)
+                if out_page_int is not None:
+                    sku_map[sku_key]["page_numbers"].add(out_page_int)
                 main_groups[primary_main_sku]["total_quantity"] += sku_obj.quantity
 
         def natural_sort_key(s: str):
@@ -601,11 +766,17 @@ class PicklistGeneratorService:
         # Build SubSkuSummary list sorted alphabetically and numerically (letter and number wise)
         all_sub_skus: List[SubSkuSummary] = []
         for sku_name, data in sorted(sku_map.items(), key=lambda x: natural_sort_key(x[0])):
+            is_unmatched_key = (
+                sku_name == "UNMATCHED"
+                or sku_name.startswith("UNMATCHED - ")
+                or "(SKU not found)" in sku_name
+                or sku_name == "SKU Not Detected on Label"
+            )
             # Strictly filter out any header words, column labels, or dummy texts
-            if sku_name != "UNMATCHED" and not is_valid_sku_candidate(sku_name):
+            if not is_unmatched_key and not is_valid_sku_candidate(sku_name):
                 continue
 
-            if sku_name == "UNMATCHED":
+            if is_unmatched_key:
                 main_cat = "UNMATCHED"
             elif sku_name in sku_to_main:
                 main_cat = sku_to_main[sku_name]
@@ -623,6 +794,7 @@ class PicklistGeneratorService:
                 quantity=data["quantity"],
                 label_count=data["label_count"],
                 courier_partners=sorted(list(data["couriers"])),
+                page_numbers=sorted(list(data.get("page_numbers") or [])),
             )
             all_sub_skus.append(sub_item)
             if main_cat in main_groups:
@@ -647,6 +819,7 @@ class PicklistGeneratorService:
                     label_count=m_data["label_count"],
                     courier_counts=m_data["courier_counts"],
                     sub_skus=m_data.get("sub_skus", []),
+                    page_numbers=sorted(list(m_data.get("page_numbers") or [])),
                 )
             )
 

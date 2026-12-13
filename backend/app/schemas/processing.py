@@ -2,7 +2,7 @@
 
 from datetime import datetime
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 from app.schemas.decision import AmbiguousLabelItem
@@ -12,6 +12,7 @@ class LabelOutputFormat(str, Enum):
     """Supported output label formats."""
 
     THERMAL_4X6 = "4x6_thermal"  # 100mm x 150mm (288 x 432 pt) direct thermal standard
+    TIGHT_CROP = "tight_crop"    # Exact tight bounding box preserving cropped label aspect ratio
     A4_GRID = "a4_grid"          # Multi-label sheet layout
 
 
@@ -182,6 +183,7 @@ class SubSkuSummary(BaseModel):
     quantity: int = Field(default=1, description="Total units of this SKU")
     label_count: int = Field(default=1, description="Number of shipping labels containing this SKU")
     courier_partners: List[str] = Field(default_factory=list, description="Couriers servicing this SKU")
+    page_numbers: List[int] = Field(default_factory=list, description="1-indexed output PDF page numbers matching this SKU")
 
 
 class MainSkuSummary(BaseModel):
@@ -191,6 +193,7 @@ class MainSkuSummary(BaseModel):
     label_count: int = Field(default=0, description="Number of labels for this main SKU group")
     courier_counts: Dict[str, int] = Field(default_factory=dict, description="Courier breakdown for this Main SKU, e.g. {'Valmo': 98, 'Shadowfax': 37}")
     sub_skus: List[SubSkuSummary] = Field(default_factory=list, description="Sub-SKU variants under this main SKU")
+    page_numbers: List[int] = Field(default_factory=list, description="1-indexed output PDF page numbers matching this group")
 
 
 class UploadInspectionResponse(BaseModel):
@@ -248,10 +251,21 @@ class ProcessingJobResponse(BaseModel):
     all_labels_duplicate: bool = Field(default=False, description="True if 100% of labels in this upload were already processed before")
     duplicate_labels: List[DuplicateLabelItem] = Field(default_factory=list, description="List of detected duplicate labels")
     excluded_duplicates_count: int = Field(default=0, description="Count of duplicate labels currently excluded from output PDF")
+    total_labels_detected: int = Field(default=0, description="Total shipping labels detected in the uploaded PDF(s) before exclusions")
+
+    # Print Tracking
+    is_printed: bool = Field(default=False, description="True once the user triggers Print on this batch")
+    printed_at: Optional[datetime] = Field(default=None, description="Timestamp when this batch was printed")
 
     # Formatted Filename (e.g. meesho1prayxis.pdf)
     formatted_filename: Optional[str] = Field(default=None, description="Custom platform-sequenced output PDF filename")
-    marketplace: Optional[str] = Field(default="Meesho", description="Detected marketplace (Meesho, Flipkart, Amazon, Myntra)")
+    marketplace: Optional[str] = Field(default="Meesho", description="Detected marketplace (Meesho, Flipkart, Snapdeal)")
+
+    # Stock Deduction Audit Summary
+    stock_deduction_summary: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Summary of automatic inventory deductions applied for this batch",
+    )
 
     # Downloads
     downloads: DownloadLinks = Field(..., description="Artifact download endpoints")

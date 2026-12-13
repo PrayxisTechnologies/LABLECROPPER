@@ -13,6 +13,8 @@ class LabelAppearance(BaseModel):
     input_filename: Optional[str] = Field(default=None, description="Original uploaded PDF filename")
     page_number: int = Field(..., description="1-indexed page number in the cropped PDF")
     created_at: datetime = Field(..., description="Processing timestamp")
+    is_printed: bool = Field(default=False, description="Whether this appearance has been printed")
+    printed_at: Optional[datetime] = Field(default=None, description="Print timestamp")
 
 
 class MasterLabelItem(BaseModel):
@@ -32,6 +34,8 @@ class MasterLabelItem(BaseModel):
     )
     first_processed_at: datetime = Field(..., description="Initial processing timestamp")
     last_processed_at: datetime = Field(..., description="Most recent processing timestamp")
+    is_printed: bool = Field(default=False, description="Whether this label has been printed by the user")
+    printed_at: Optional[datetime] = Field(default=None, description="Most recent print timestamp")
 
 
 class MasterSheetResponse(BaseModel):

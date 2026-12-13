@@ -7,6 +7,7 @@ import { Header } from "@/components/Header";
 import { GoogleSignInButton } from "@/components/GoogleSignInButton";
 import { useAuth } from "@/lib/auth-context";
 import { OtpVerificationModal } from "@/components/auth/OtpVerificationModal";
+import { trackSeoEvent } from "@/lib/analytics";
 
 export default function RegisterPage() {
   const router = useRouter();
@@ -84,6 +85,7 @@ export default function RegisterPage() {
   const handleOtpVerified = async () => {
     try {
       await register(email.trim(), password, name.trim() || undefined);
+      trackSeoEvent("user_signup", { method: "email_otp" });
       setShowOtpModal(false);
       router.push("/dashboard/skus");
     } catch (err: unknown) {

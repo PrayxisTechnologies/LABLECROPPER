@@ -134,6 +134,15 @@ export default function MasterSheetPage() {
 
     const printUrl = getSingleLabelPrintUrl(app.job_id, app.page_number);
 
+    setItems((prev) =>
+      prev.map((row) =>
+        row.appearances?.some((a) => a.job_id === app.job_id && a.page_number === app.page_number)
+          ? { ...row, is_printed: true }
+          : row
+      )
+    );
+    dataCacheRef.current.clear();
+
     let iframe = document.getElementById("single-label-print-iframe") as HTMLIFrameElement;
     if (!iframe) {
       iframe = document.createElement("iframe");
@@ -283,6 +292,11 @@ export default function MasterSheetPage() {
     try {
       const pdfBlob = await apiPrintSelectedMasterLabels(Array.from(selectedIds));
       const blobUrl = window.URL.createObjectURL(pdfBlob);
+
+      setItems((prev) =>
+        prev.map((row) => (selectedIds.has(row.id) ? { ...row, is_printed: true } : row))
+      );
+      dataCacheRef.current.clear();
 
       // Open printable PDF in new tab/window
       const printWindow = window.open(blobUrl, "_blank");
@@ -680,8 +694,17 @@ export default function MasterSheetPage() {
                           )}
                         </button>
                       </div>
-                      <span className="text-[10px] text-slate-500">
-                        {item.marketplace} • Added {new Date(item.first_processed_at).toLocaleDateString()}
+                      <span className="text-[10px] text-slate-500 flex items-center gap-1.5 mt-0.5">
+                        <span>{item.marketplace} • Added {new Date(item.first_processed_at).toLocaleDateString()}</span>
+                        <span
+                          className={`px-1.5 py-0.2 rounded font-bold text-[9px] ${
+                            item.is_printed !== false
+                              ? "bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-500/30"
+                              : "bg-slate-100 dark:bg-navy-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-navy-700"
+                          }`}
+                        >
+                          {item.is_printed !== false ? "✓ Printed" : "Not Printed"}
+                        </span>
                       </span>
                     </td>
 

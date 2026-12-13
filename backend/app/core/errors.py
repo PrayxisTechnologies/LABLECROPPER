@@ -58,6 +58,34 @@ class MaxFilesExceededException(LabelFlowException):
         )
 
 
+class PlatformMismatchException(LabelFlowException):
+    """Raised when a user uploads shipping labels for a different marketplace on a dedicated platform cropper."""
+
+    def __init__(self, expected_platform: str, detected_platforms: list[str]):
+        detected_str = ", ".join(detected_platforms) if detected_platforms else "another platform"
+        if any(p in ("Amazon", "Myntra") for p in detected_platforms):
+            message = (
+                f"Wrong Platform Label Detected: You are currently on the {expected_platform} Label Cropper, "
+                f"but the uploaded PDF contains {detected_str} shipping label(s). "
+                f"Dedicated {detected_str} support is currently Upcoming — please upload only {expected_platform} PDFs here."
+            )
+        else:
+            message = (
+                f"Wrong Platform Label Detected: You are currently on the {expected_platform} Label Cropper, "
+                f"but the uploaded PDF contains {detected_str} shipping label(s). "
+                f"Please upload only {expected_platform} PDFs here, or switch to the {detected_str} Cropper (or All-in-One Home Cropper)."
+            )
+        super().__init__(
+            message=message,
+            status_code=400,
+            error_code="PLATFORM_MISMATCH",
+            details={
+                "expected_platform": expected_platform,
+                "detected_platforms": detected_platforms,
+            },
+        )
+
+
 async def label_flow_exception_handler(request: Request, exc: LabelFlowException) -> JSONResponse:
     """Handle custom application exceptions and format unified response."""
     return JSONResponse(

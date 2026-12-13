@@ -1,23 +1,30 @@
 import type { Metadata } from "next";
-import CropLabelsPage from "@/components/CropLabelsPage";
+import { UpcomingPlatformPage } from "@/components/UpcomingPlatformPage";
 
 export const metadata: Metadata = {
-  title: "Myntra Shipping Label Cropper (4×6 Thermal Format)",
+  title: "Myntra Shipping Label Cropper (Upcoming) — 4×6 Thermal Logistics Labels",
   description:
-    "Free online Myntra shipping label cropper. Crop Myntra logistics labels to 4x6 thermal printer size, preserve fashion SKU barcodes, and generate picklists.",
-  keywords: [
-    "Myntra label cropper",
-    "Myntra shipping label 4x6",
-    "Crop Myntra PDF label",
-  ],
+    "Dedicated Myntra 4×6 thermal shipping label cropper is coming soon on LabelCropper. Meanwhile use our free Meesho, Flipkart & Snapdeal croppers.",
+  robots: {
+    index: false,
+    follow: true,
+  },
+  alternates: {
+    canonical: "/myntra",
+  },
 };
 
 export default function MyntraCropperPage() {
   return (
-    <CropLabelsPage
+    <UpcomingPlatformPage
       platformName="Myntra"
-      platformTitle="Crop Myntra Logistics Labels"
-      platformSubtitle="Upload Myntra shipping PDFs to format 4×6 thermal labels with SKU barcode preservation and courier sorting."
+      description="We are engineering dedicated vector cropping, fashion SKU barcode extraction, and carrier sorting for Myntra PPMP & seller portal labels. Launching shortly!"
+      plannedFeatures={[
+        "Myntra Logistics 4×6 Thermal Crop",
+        "Style & Fashion SKU Extraction",
+        "Courier & Dispatch Bag Sorting",
+        "Consolidated Warehouse Picklist CSV",
+      ]}
     />
   );
 }

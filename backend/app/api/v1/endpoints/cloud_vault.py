@@ -321,9 +321,11 @@ async def sync_cloud_vault(
                 c_at_ms = int(now_utc.timestamp() * 1000)
 
             orig_files = j.get("original_filenames") or []
-            for orig in orig_files:
-                if orig:
-                    printed_filenames_set.add(orig.strip())
+            is_job_printed = j.get("is_printed") is not False
+            if is_job_printed:
+                for orig in orig_files:
+                    if orig:
+                        printed_filenames_set.add(orig.strip())
 
             formatted_name = j.get("formatted_filename") or f"labels_{jid}.pdf"
             history_items.append({
@@ -339,7 +341,7 @@ async def sync_cloud_vault(
                 "type_badge": "Label Only",
                 "download_url": f"{settings.API_V1_PREFIX}/labels/jobs/{jid}/download/pdf",
                 "view_url": f"{settings.API_V1_PREFIX}/labels/jobs/{jid}/view/pdf",
-                "status": "printed",
+                "status": "printed" if is_job_printed else "cropped",
                 "selected": False,
                 "created_at": c_at_ms,
                 "printedAt": c_at_ms,

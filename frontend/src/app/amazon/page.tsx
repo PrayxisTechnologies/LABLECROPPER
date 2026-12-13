@@ -1,24 +1,30 @@
 import type { Metadata } from "next";
-import CropLabelsPage from "@/components/CropLabelsPage";
+import { UpcomingPlatformPage } from "@/components/UpcomingPlatformPage";
 
 export const metadata: Metadata = {
-  title: "Amazon Shipping Label Cropper (Easy Ship 4×6 Thermal)",
+  title: "Amazon Shipping Label Cropper (Upcoming) — 4×6 Easy Ship Thermal Labels",
   description:
-    "Free online Amazon India shipping label cropper. Crop Amazon Easy Ship and Self-Ship PDFs to 4x6 thermal printer size, preserve tracking barcodes, and remove tax invoices.",
-  keywords: [
-    "Amazon label cropper",
-    "Amazon easy ship label 4x6",
-    "Crop Amazon shipping label",
-    "Amazon thermal printer label",
-  ],
+    "Dedicated Amazon India Easy Ship & FBA 4×6 shipping label cropper is coming soon on LabelCropper. Meanwhile use our free Meesho, Flipkart & Snapdeal croppers.",
+  robots: {
+    index: false,
+    follow: true,
+  },
+  alternates: {
+    canonical: "/amazon",
+  },
 };
 
 export default function AmazonCropperPage() {
   return (
-    <CropLabelsPage
+    <UpcomingPlatformPage
       platformName="Amazon"
-      platformTitle="Crop Amazon Shipping Labels"
-      platformSubtitle="Upload your Amazon Easy Ship or Self-Ship PDFs to automatically crop 4×6 thermal labels and organize by SKU."
+      description="We are currently building dedicated vector boundary detection and automated tax-invoice separation for Amazon Easy Ship, Self-Ship, and FBA shipping labels. Launching shortly!"
+      plannedFeatures={[
+        "Amazon Easy Ship 4×6 Vector Crop",
+        "Automated Tax Invoice Separation",
+        "ATS / Tracking Barcode Protection",
+        "Automated SKU & Picklist Grouping",
+      ]}
     />
   );
 }

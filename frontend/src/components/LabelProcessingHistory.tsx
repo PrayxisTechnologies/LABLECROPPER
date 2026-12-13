@@ -131,6 +131,17 @@ export function LabelProcessingHistory({
                     <span className="inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/15 text-emerald-800 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-500/30">
                       {item.type_badge || "Label Only"}
                     </span>
+                    {item.is_printed !== undefined && (
+                      <span
+                        className={`inline-flex items-center text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                          item.is_printed
+                            ? "bg-cyan-100 dark:bg-cyan-neon/15 text-cyan-700 dark:text-cyan-neon border-cyan-300 dark:border-cyan-neon/30"
+                            : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 border-slate-200 dark:border-slate-700"
+                        }`}
+                      >
+                        {item.is_printed ? "✓ Printed" : "Not Printed"}
+                      </span>
+                    )}
                   </div>
                 </div>
               </div>

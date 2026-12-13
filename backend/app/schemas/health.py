@@ -1,6 +1,7 @@
 """Health check response models."""
 
 from datetime import datetime
+from typing import Optional
 from pydantic import BaseModel, Field
 
 
@@ -25,4 +26,6 @@ class HealthResponse(BaseModel):
     environment: str = Field(..., description="Active runtime environment")
     timestamp: datetime = Field(..., description="Current server UTC timestamp")
     database_connected: bool = Field(False, description="MongoDB connection state")
+    database_mode: str = Field("local_fallback", description="Active database mode: mongodb_atlas or local_fallback")
+    database_error: Optional[str] = Field(None, description="Last MongoDB connection error when using fallback")
     capabilities: ServiceCapabilities = Field(default_factory=ServiceCapabilities)

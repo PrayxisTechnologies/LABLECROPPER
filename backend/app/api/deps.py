@@ -1,13 +1,27 @@
 """Authentication and database dependencies for API endpoints."""
 
-from typing import Any, Dict, Optional
+import asyncio
+import time
+from typing import Any, Dict, Optional, Tuple
 from fastapi import Cookie, Depends, Header, HTTPException, Request, status
 
 from app.core.config import get_settings
 from app.core.security import decode_access_token
-from app.db.mongodb import ObjectId, get_db
+from app.db.mongodb import ObjectId, get_db, get_db_epoch
 
 settings = get_settings()
+
+# Short-TTL in-process user cache avoids redundant MongoDB roundtrips on every authenticated API call
+_USER_CACHE: Dict[str, Tuple[int, float, Dict[str, Any]]] = {}
+_USER_CACHE_TTL_SEC = 60.0
+
+
+def invalidate_user_cache(user_id: Optional[str] = None) -> None:
+    """Clear cached user record after profile, password, or settings mutations."""
+    if user_id is None:
+        _USER_CACHE.clear()
+    else:
+        _USER_CACHE.pop(str(user_id), None)
 
 
 async def _extract_token_from_request(
@@ -48,14 +62,30 @@ async def get_optional_current_user(
     if db is None:
         return None
 
-    user_id = payload["sub"]
+    user_id = str(payload["sub"])
+    now_mono = time.monotonic()
+    db_epoch = get_db_epoch()
+    cached = _USER_CACHE.get(user_id)
+    if cached and cached[0] == db_epoch and (now_mono - cached[1]) < _USER_CACHE_TTL_SEC:
+        u_doc = cached[2]
+        if u_doc.get("is_active", True):
+            return u_doc
+        return None
+
     try:
-        user_query = {"$or": [{"_id": str(user_id)}]}
+        id_candidates: list[Any] = [user_id]
         if ObjectId.is_valid(user_id):
-            user_query["$or"].append({"_id": ObjectId(user_id)})
-        user = await db.users.find_one(user_query)
+            id_candidates.append(ObjectId(user_id))
+        user = await asyncio.wait_for(
+            db.users.find_one({"_id": {"$in": id_candidates}}),
+            timeout=6.0,
+        )
         if not user or not user.get("is_active", True):
+            _USER_CACHE.pop(user_id, None)
             return None
+        _USER_CACHE[user_id] = (db_epoch, now_mono, user)
+        if len(_USER_CACHE) > 2000:
+            _USER_CACHE.clear()
         return user
     except Exception:
         return None

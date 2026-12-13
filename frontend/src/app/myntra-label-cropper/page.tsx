@@ -1,8 +1,8 @@
 import type { Metadata } from "next";
-import CropLabelsPage from "../crop-labels/page";
+import CropLabelsPage from "@/components/CropLabelsPage";
 
 export const metadata: Metadata = {
-  title: "Myntra Shipping Label Cropper (4×6 Thermal Format)",
+  title: "Myntra Shipping Label Cropper (4×6 Thermal Format) — Coming Soon",
   description:
     "Free online Myntra shipping label cropper. Crop Myntra logistics labels to 4x6 thermal printer size, preserve fashion SKU barcodes, and generate picklists.",
   keywords: [
@@ -10,6 +10,10 @@ export const metadata: Metadata = {
     "Myntra shipping label 4x6",
     "Crop Myntra PDF label",
   ],
+  robots: {
+    index: false,
+    follow: true,
+  },
 };
 
 export default function MyntraLabelCropperPage() {

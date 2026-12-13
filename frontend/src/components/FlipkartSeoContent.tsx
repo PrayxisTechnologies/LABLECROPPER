@@ -254,7 +254,21 @@ export const FlipkartSeoContent: React.FC = () => {
             href="/blogs/flipkart-shipping-label-cropper-thermal-setup-guide"
             className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
           >
-            <span>Flipkart Thermal Printer Setup & DPI Rules</span>
+            <span>Flipkart Thermal Printer Setup &amp; DPI Rules</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/blogs/thermal-barcode-blurry-dpi-fix-meesho-flipkart"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Fix Blurry Ekart 4×6 Barcodes Permanently</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/warehouse-picklist-generator"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Flipkart Multi-Qty Picklist CSV Generator</span>
             <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
           </Link>
         </div>

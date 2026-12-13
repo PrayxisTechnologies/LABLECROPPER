@@ -2,6 +2,7 @@
 
 import React, { useRef, useState } from "react";
 import { validateClientPdf } from "@/lib/utils";
+import type { JobTelemetry } from "@/lib/api";
 
 interface DropZoneProps {
   onFilesSelected: (files: File[]) => void;
@@ -12,6 +13,7 @@ interface DropZoneProps {
   progressPercent?: number;
   processingStage?: string;
   activeFileName?: string;
+  telemetry?: JobTelemetry | null;
 }
 
 export const DropZone: React.FC<DropZoneProps> = ({
@@ -23,6 +25,7 @@ export const DropZone: React.FC<DropZoneProps> = ({
   progressPercent = 0,
   processingStage = "Extracting 4×6 shipping labels...",
   activeFileName = "",
+  telemetry = null,
 }) => {
   const [isDragging, setIsDragging] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -185,9 +188,19 @@ export const DropZone: React.FC<DropZoneProps> = ({
               />
             </div>
             <div className="flex justify-between items-center text-[11px] text-slate-500 dark:text-slate-400 font-medium px-0.5">
-              <span>Fast Thermal Pipeline</span>
+              <span>
+                {telemetry?.totalPages && telemetry.totalPages > 0
+                  ? `${telemetry.processedPages ?? 0} / ${telemetry.totalPages} pages`
+                  : "Parallel Thermal Engine"}
+              </span>
               <span className="font-mono font-semibold text-slate-700 dark:text-slate-300">
-                {Math.round(progressPercent)}% completed
+                {Math.round(progressPercent)}%
+                {typeof telemetry?.elapsedSeconds === "number" && telemetry.elapsedSeconds > 0
+                  ? ` • ${telemetry.elapsedSeconds.toFixed(1)}s`
+                  : ""}
+                {typeof telemetry?.etaSeconds === "number" && telemetry.etaSeconds > 0
+                  ? ` • ~${telemetry.etaSeconds.toFixed(0)}s left`
+                  : ""}
               </span>
             </div>
           </div>

@@ -6,6 +6,8 @@ import { getApiBaseUrl } from "./api";
 import {
   Decision,
   GoogleDriveStatus,
+  InventoryItem,
+  InventoryListResponse,
   JobHistoryResponse,
   MasterSheetResponse,
   ProcessingJobResponse,
@@ -13,6 +15,8 @@ import {
   SaveToDriveResponse,
   SKUImportResult,
   SKUListResponse,
+  StockAlertsResponse,
+  StockTransactionsResponse,
   TokenResponse,
   User,
   UserSettings,
@@ -70,6 +74,28 @@ export function getAuthHeaders(): Record<string, string> {
     headers["Authorization"] = `Bearer ${token}`;
   }
   return headers;
+}
+
+async function fetchWithTimeout(
+  url: string,
+  options: RequestInit = {},
+  timeoutMs: number = 12000
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, {
+      ...options,
+      signal: controller.signal,
+    });
+  } catch (err: unknown) {
+    if (err instanceof DOMException && err.name === "AbortError") {
+      throw new Error("Server took too long to respond. Please check backend/DB connection and retry.");
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /* ========================================================
@@ -277,11 +303,15 @@ export async function apiGetMe(): Promise<User | null> {
   }
 
   try {
-    const res = await fetch(`${baseUrl}/auth/me`, {
-      method: "GET",
-      headers,
-      credentials: "include",
-    });
+    const res = await fetchWithTimeout(
+      `${baseUrl}/auth/me`,
+      {
+        method: "GET",
+        headers,
+        credentials: "include",
+      },
+      8000
+    );
 
     if (!res.ok) {
       if (res.status === 401) {
@@ -321,7 +351,9 @@ export async function apiUpdateSettings(
     throw new Error(err.detail || "Failed to update preferences.");
   }
 
-  return await res.json();
+  const updatedUser: User = await res.json();
+  setStoredUser(updatedUser);
+  return updatedUser;
 }
 
 /* ========================================================
@@ -331,6 +363,8 @@ export async function apiUpdateSettings(
 export async function apiGetSkus(params?: {
   search?: string;
   is_active?: boolean;
+  include_inactive?: boolean;
+  include_stats?: boolean;
   page?: number;
   size?: number;
 }): Promise<SKUListResponse> {
@@ -339,15 +373,23 @@ export async function apiGetSkus(params?: {
   if (params?.search) searchParams.append("search", params.search);
   if (params?.is_active !== undefined)
     searchParams.append("is_active", String(params.is_active));
+  if (params?.include_inactive)
+    searchParams.append("include_inactive", "true");
+  if (params?.include_stats)
+    searchParams.append("include_stats", "true");
   if (params?.page) searchParams.append("page", String(params.page));
   if (params?.size) searchParams.append("size", String(params.size));
 
   const url = `${baseUrl}/skus?${searchParams.toString()}`;
-  const res = await fetch(url, {
-    method: "GET",
-    headers: getAuthHeaders(),
-    credentials: "include",
-  });
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: "GET",
+      headers: getAuthHeaders(),
+      credentials: "include",
+    },
+    12000
+  );
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -443,18 +485,24 @@ export async function apiImportSkusCsv(file: File): Promise<SKUImportResult> {
 
 export async function apiExportSkusCsv(): Promise<Blob> {
   const baseUrl = getApiBaseUrl();
-  const res = await fetch(`${baseUrl}/skus/export-csv`, {
-    method: "GET",
-    headers: getAuthHeaders(),
-    credentials: "include",
-  });
+  const res = await fetchWithTimeout(
+    `${baseUrl}/skus/export-csv`,
+    {
+      method: "GET",
+      headers: getAuthHeaders(),
+      credentials: "include",
+    },
+    15000
+  );
 
   if (!res.ok) {
-    throw new Error("Failed to export SKU database.");
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to export SKU database.");
   }
 
   return await res.blob();
 }
+
 
 export async function apiSyncSkusFromJobs(): Promise<{
   success: boolean;
@@ -486,11 +534,15 @@ export async function apiGetJobHistory(
   trash: boolean = false
 ): Promise<JobHistoryResponse> {
   const baseUrl = getApiBaseUrl();
-  const res = await fetch(`${baseUrl}/jobs/history?page=${page}&size=${size}&trash=${trash}`, {
-    method: "GET",
-    headers: getAuthHeaders(),
-    credentials: "include",
-  });
+  const res = await fetchWithTimeout(
+    `${baseUrl}/jobs/history?page=${page}&size=${size}&trash=${trash}`,
+    {
+      method: "GET",
+      headers: getAuthHeaders(),
+      credentials: "include",
+    },
+    12000
+  );
 
   if (!res.ok) {
     throw new Error("Failed to load processing history.");
@@ -511,6 +563,27 @@ export async function apiTrashJob(jobId: string): Promise<void> {
     const err = await res.json().catch(() => ({}));
     throw new Error(err.detail || "Failed to move batch to trash.");
   }
+}
+
+export async function apiMarkJobPrinted(jobId: string): Promise<{
+  success: boolean;
+  job_id: string;
+  is_printed: boolean;
+  printed_at: string;
+}> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/jobs/${jobId}/mark-printed`, {
+    method: "POST",
+    headers: getAuthHeaders(),
+    credentials: "include",
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to mark batch as printed.");
+  }
+
+  return await res.json();
 }
 
 export async function apiRestoreJob(jobId: string): Promise<void> {
@@ -578,7 +651,8 @@ export async function apiEmptyTrash(): Promise<{ message: string; deleted_count:
 
 export async function apiResolveAmbiguity(
   jobId: string,
-  resolutions: SaveDecisionRequest[]
+  resolutions: SaveDecisionRequest[],
+  configOverrides?: Record<string, unknown>
 ): Promise<ProcessingJobResponse> {
   const baseUrl = getApiBaseUrl();
   const res = await fetch(`${baseUrl}/labels/jobs/${jobId}/resolve-ambiguity`, {
@@ -591,6 +665,7 @@ export async function apiResolveAmbiguity(
     body: JSON.stringify({
       resolutions,
       recompile_output: true,
+      ...(configOverrides ? { config: configOverrides } : {}),
     }),
   });
 
@@ -624,11 +699,15 @@ export async function apiGetMasterSheet(params?: {
   if (params?.size) searchParams.append("size", String(params.size));
 
   const url = `${baseUrl}/master-sheet?${searchParams.toString()}`;
-  const res = await fetch(url, {
-    method: "GET",
-    headers: getAuthHeaders(),
-    credentials: "include",
-  });
+  const res = await fetchWithTimeout(
+    url,
+    {
+      method: "GET",
+      headers: getAuthHeaders(),
+      credentials: "include",
+    },
+    15000
+  );
 
   if (!res.ok) {
     const err = await res.json().catch(() => ({}));
@@ -685,6 +764,7 @@ export async function apiExportMasterSheetCsv(params?: {
 
   return await res.blob();
 }
+
 
 export function getSingleLabelPrintUrl(jobId: string, pageNumber: number): string {
   const baseUrl = getApiBaseUrl();
@@ -793,4 +873,329 @@ export async function apiPrintSelectedMasterLabels(
 
   return await res.blob();
 }
+
+/* ========================================================
+   STOCK MANAGEMENT & INVENTORY ALERTS APIS
+   ======================================================== */
+
+export async function apiGetInventory(params?: {
+  search?: string;
+  status_filter?: string;
+}): Promise<InventoryListResponse> {
+  const baseUrl = getApiBaseUrl();
+  const qs = new URLSearchParams();
+  if (params?.search) qs.set("search", params.search);
+  if (params?.status_filter) qs.set("status_filter", params.status_filter);
+
+  const res = await fetchWithTimeout(
+    `${baseUrl}/inventory${qs.toString() ? `?${qs.toString()}` : ""}`,
+    {
+      headers: getAuthHeaders(),
+      credentials: "include",
+    },
+    12000
+  );
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to fetch stock inventory.");
+  }
+
+  return await res.json();
+}
+
+export async function apiCreateInventoryItem(payload: {
+  sku_code: string;
+  product_name?: string;
+  keywords?: string[];
+  stock_qty: number;
+  low_stock_threshold: number;
+  unit?: string;
+  notes?: string;
+}): Promise<InventoryItem> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/inventory`, {
+    method: "POST",
+    headers: {
+      ...getAuthHeaders(),
+      "Content-Type": "application/json",
+    },
+    credentials: "include",
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to add product to stock.");
+  }
+
+  return await res.json();
+}
+
+export async function apiUpdateInventoryItem(
+  skuId: string,
+  payload: {
+    product_name?: string;
+    keywords?: string[];
+    stock_qty?: number;
+    restock_delta?: number;
+    low_stock_threshold?: number;
+    track_stock?: boolean;
+    unit?: string;
+    notes?: string;
+  }
+): Promise<InventoryItem> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/inventory/${skuId}`, {
+    method: "PUT",
+    headers: {
+      ...getAuthHeaders(),
+      "Content-Type": "application/json",
+    },
+    credentials: "include",
+    body: JSON.stringify(payload),
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to update stock quantity.");
+  }
+
+  return await res.json();
+}
+
+export async function apiGetStockAlerts(): Promise<StockAlertsResponse> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/inventory/alerts`, {
+    headers: getAuthHeaders(),
+    credentials: "include",
+  });
+
+  if (!res.ok) {
+    throw new Error("Failed to fetch stock alerts.");
+  }
+
+  return await res.json();
+}
+
+export async function apiGetStockTransactions(params?: {
+  page?: number;
+  size?: number;
+  sku_code?: string;
+}): Promise<StockTransactionsResponse> {
+  const baseUrl = getApiBaseUrl();
+  const qs = new URLSearchParams();
+  if (params?.page) qs.set("page", String(params.page));
+  if (params?.size) qs.set("size", String(params.size));
+  if (params?.sku_code) qs.set("sku_code", params.sku_code);
+
+  const res = await fetch(`${baseUrl}/inventory/transactions${qs.toString() ? `?${qs.toString()}` : ""}`, {
+    headers: getAuthHeaders(),
+    credentials: "include",
+  });
+
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to fetch stock transactions.");
+  }
+
+  return await res.json();
+}
+
+// --- Admin SEO & Blog CMS APIs ---
+
+export interface AdminSeoFaq {
+  question: string;
+  answer: string;
+}
+
+export interface AdminSeoBlog {
+  id: string;
+  slug: string;
+  title: string;
+  seo_title?: string | null;
+  excerpt: string;
+  category: string;
+  author: string;
+  read_time: string;
+  primary_keyword?: string | null;
+  keywords: string[];
+  canonical_url?: string | null;
+  status: "draft" | "scheduled" | "published";
+  scheduled_at?: string | null;
+  faqs: AdminSeoFaq[];
+  content: string;
+  created_at?: string | null;
+  updated_at?: string | null;
+  published_at?: string | null;
+}
+
+export interface AdminSeoBlogPayload {
+  slug: string;
+  title: string;
+  seo_title?: string | null;
+  excerpt: string;
+  category: string;
+  author?: string;
+  read_time?: string;
+  primary_keyword?: string | null;
+  keywords: string[];
+  canonical_url?: string | null;
+  status: "draft" | "scheduled" | "published";
+  scheduled_at?: string | null;
+  faqs: AdminSeoFaq[];
+  content: string;
+}
+
+export interface AdminSeoKeywordMap {
+  id: string;
+  keyword: string;
+  category: string;
+  intent: string;
+  target_url: string;
+  priority: string;
+  notes?: string | null;
+  updated_at?: string | null;
+}
+
+export interface AdminSeoAuditChecklistItem {
+  id?: string;
+  item?: string;
+  label?: string;
+  status: "pass" | "action_needed" | "ok" | "warning" | "info";
+  detail?: string;
+}
+
+export interface AdminSeoAuditReport {
+  database_connected: boolean;
+  cms_blogs_total: number;
+  cms_blogs_published: number;
+  cms_blogs_draft: number;
+  cms_blogs_scheduled: number;
+  tracked_keyword_mappings: number;
+  checklist: AdminSeoAuditChecklistItem[];
+}
+
+export async function apiAdminGetSeoBlogs(): Promise<AdminSeoBlog[]> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/seo/admin/blogs`, {
+    headers: getAuthHeaders(),
+    credentials: "include",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to load SEO blogs.");
+  }
+  const data = await res.json();
+  return data.items || [];
+}
+
+export async function apiAdminCreateSeoBlog(payload: AdminSeoBlogPayload): Promise<AdminSeoBlog> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/seo/admin/blogs`, {
+    method: "POST",
+    headers: getAuthHeaders(),
+    credentials: "include",
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to create SEO article.");
+  }
+  return await res.json();
+}
+
+export async function apiAdminUpdateSeoBlog(
+  blogId: string,
+  payload: Partial<AdminSeoBlogPayload>
+): Promise<AdminSeoBlog> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/seo/admin/blogs/${encodeURIComponent(blogId)}`, {
+    method: "PUT",
+    headers: getAuthHeaders(),
+    credentials: "include",
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to update SEO article.");
+  }
+  return await res.json();
+}
+
+export async function apiAdminDeleteSeoBlog(blogId: string): Promise<void> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/seo/admin/blogs/${encodeURIComponent(blogId)}`, {
+    method: "DELETE",
+    headers: getAuthHeaders(),
+    credentials: "include",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to delete SEO article.");
+  }
+}
+
+export async function apiAdminGetSeoKeywords(): Promise<AdminSeoKeywordMap[]> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/seo/admin/keywords`, {
+    headers: getAuthHeaders(),
+    credentials: "include",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to load keyword mappings.");
+  }
+  const data = await res.json();
+  return data.items || [];
+}
+
+export async function apiAdminUpsertSeoKeyword(payload: {
+  keyword: string;
+  category: string;
+  intent: string;
+  target_url: string;
+  priority: string;
+  notes?: string;
+}): Promise<AdminSeoKeywordMap> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/seo/admin/keywords`, {
+    method: "POST",
+    headers: getAuthHeaders(),
+    credentials: "include",
+    body: JSON.stringify(payload),
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to save keyword mapping.");
+  }
+  return await res.json();
+}
+
+export async function apiAdminDeleteSeoKeyword(kwId: string): Promise<void> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/seo/admin/keywords/${encodeURIComponent(kwId)}`, {
+    method: "DELETE",
+    headers: getAuthHeaders(),
+    credentials: "include",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to delete keyword mapping.");
+  }
+}
+
+export async function apiAdminGetSeoAudit(): Promise<AdminSeoAuditReport> {
+  const baseUrl = getApiBaseUrl();
+  const res = await fetch(`${baseUrl}/seo/admin/audit`, {
+    headers: getAuthHeaders(),
+    credentials: "include",
+  });
+  if (!res.ok) {
+    const err = await res.json().catch(() => ({}));
+    throw new Error(err.detail || "Failed to load SEO audit report.");
+  }
+  return await res.json();
+}
+
 

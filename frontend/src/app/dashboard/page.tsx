@@ -84,6 +84,18 @@ export default function DashboardOverviewPage() {
               </svg>
               <span>Master Label Sheet</span>
             </Link>
+            <Link
+              href="/dashboard/stock"
+              className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 hover:bg-emerald-100 font-semibold text-xs transition-colors shadow-sm"
+            >
+              <span>📦 Stock Management</span>
+            </Link>
+            <Link
+              href="/dashboard/settings"
+              className="inline-flex items-center space-x-2 px-4 py-2 rounded-xl bg-white dark:bg-navy-900 border border-slate-200 dark:border-navy-700 text-slate-700 dark:text-slate-200 hover:border-cyan-500 font-semibold text-xs transition-colors shadow-sm"
+            >
+              <span>⚙️ Alerts &amp; Settings</span>
+            </Link>
           </div>
         </div>
       </div>

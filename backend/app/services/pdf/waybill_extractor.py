@@ -16,7 +16,7 @@ RE_VALMO_WBL = re.compile(r"\b(VL\s*\d{8,18}|PLO\-[A-Za-z0-9]{6,16})\b", re.I)
 # 2. Shadowfax (e.g. SF4361758012FPL, SF4361758012, SFX...)
 # Note: On Meesho/Flipkart, Shadowfax AWBs commonly end with warehouse suffixes like FPL, FPD, DEL, EXP
 RE_SHADOWFAX_WBL = re.compile(
-    r"\b(SF\s*\d{8,14}\s*[A-Za-z]{0,5}|SFX\s*\d{7,14}\s*[A-Za-z]{0,5}|SF[A-Za-z0-9]{10,18})\b",
+    r"\b(SF\s*\d{8,14}\s*[A-Za-z]{0,5}|SFX\s*\d{7,14}\s*[A-Za-z]{0,5})\b",
     re.I,
 )
 
@@ -28,7 +28,7 @@ RE_XPRESSBEES_WBL = re.compile(
 
 # 4. Ekart Logistics (e.g. FMPP4416844984, FMPC..., FMP..., MP..., SR...)
 RE_EKART_WBL = re.compile(
-    r"\b(FMPP\s*\d{8,16}|FMPC\s*\d{8,16}|FMP[A-Za-z0-9]{8,16}|MP\d{8,16}|SR[A-Za-z0-9]{8,16})\b",
+    r"\b(FMPP\s*\d{8,16}|FMPC\s*\d{8,16}|FMP[A-Za-z0-9]{8,16}|MP\s*\d{8,16}|SR[A-Za-z0-9]{8,16})\b",
     re.I,
 )
 

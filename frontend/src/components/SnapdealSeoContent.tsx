@@ -12,12 +12,12 @@ const SNAPDEAL_FAQS: FAQItem[] = [
   {
     question: "How do I crop Snapdeal shipping labels into a 4×6 thermal format?",
     answer:
-      "Download your combined bulk PDF orders or invoice packslips from the Snapdeal Seller Panel. Drop the file into LabelFlow above. Our high-precision vector engine isolates the lower shipping packslip, removes the upper customer GST tax invoice, and produces a print-ready 4×6 inch (100×150 mm) vector thermal PDF.",
+      "Download your combined bulk PDF orders or invoice packslips from the Snapdeal Seller Panel. Drop the file into LabelCropper above. Our high-precision vector engine isolates the shipping packslip, removes the customer GST tax invoice, and produces a print-ready 4×6 inch (100×150 mm) vector thermal PDF.",
   },
   {
     question: "Will Delhivery and courier automated sorting machines scan the cropped label barcodes?",
     answer:
-      "Yes. Snapdeal parcels are dispatched through Delhivery, Shadowfax, Xpressbees, and other partners. LabelFlow preserves mathematical vector paths with zero blur, maintaining 100% quiet zones for both courier tracking barcodes and Snapdeal reference barcodes (SLP numbers).",
+      "Yes. Snapdeal parcels are dispatched through Delhivery, Shadowfax, Xpressbees, and other partners. LabelCropper preserves mathematical vector paths with zero blur, maintaining 100% quiet zones for both courier tracking barcodes and Snapdeal reference barcodes (SLP numbers).",
   },
   {
     question: "Can I organize Snapdeal packets by SKU and Courier Partner?",
@@ -27,10 +27,10 @@ const SNAPDEAL_FAQS: FAQItem[] = [
   {
     question: "What thermal printer settings should I use for Snapdeal labels?",
     answer:
-      "Set your thermal printer page size to 4×6 inches (100×150 mm or 4.00 × 6.00 in). Our output PDF includes 10 pt safe padding on all four edges so hardware printer rollers never clip barcodes or text.",
+      "Set your thermal printer page size to 4×6 inches (100×150 mm or 4.00 × 6.00 in). Our output PDF includes safe padding on all four edges so hardware printer rollers never clip barcodes or text.",
   },
   {
-    question: "Is LabelFlow free for Snapdeal sellers?",
+    question: "Is LabelCropper free for Snapdeal sellers?",
     answer:
       "Yes, 100% Free! You can process unlimited Snapdeal PDF manifests with zero subscription fees, no watermarks, and fast local processing.",
   },
@@ -72,7 +72,7 @@ export const SnapdealSeoContent: React.FC = () => {
           Snapdeal Shipping Label Cropper & 4×6 Thermal Converter
         </h2>
         <p className="text-sm sm:text-base text-slate-600 dark:text-slate-300 leading-relaxed">
-          Snapdeal generates combined A4 invoice-packslips with customer GST invoices on the upper half and shipping barcodes on the lower half. LabelFlow automatically separates the tax invoice, crops the packslip with exact borders, and prepares 4×6 direct thermal roll stickers for high-speed dispatch.
+          Snapdeal generates combined A4 invoice-packslips with customer GST invoices on the side and shipping barcodes on the packslip box. LabelCropper automatically separates the tax invoice, crops the shipping label with exact borders, extracts your SKU from PRODUCT NAME, and prepares 4×6 direct thermal roll stickers for high-speed dispatch.
         </p>
       </section>
 
@@ -131,7 +131,7 @@ export const SnapdealSeoContent: React.FC = () => {
 
           <div className="p-4 rounded-xl bg-slate-50 dark:bg-navy-900/60 border border-slate-200 dark:border-navy-800 space-y-1">
             <span className="text-xs font-mono font-bold text-red-600 dark:text-red-400">STEP 2</span>
-            <h4 className="text-sm font-bold text-slate-900 dark:text-white">Upload to LabelFlow</h4>
+            <h4 className="text-sm font-bold text-slate-900 dark:text-white">Upload to LabelCropper</h4>
             <p className="text-xs text-slate-600 dark:text-slate-400">
               Drag &amp; drop the PDF into the cropper. The engine crops the label and sorts by courier in seconds.
             </p>
@@ -178,6 +178,43 @@ export const SnapdealSeoContent: React.FC = () => {
               </div>
             );
           })}
+        </div>
+      </section>
+
+      {/* Related Guides & Feature Tools */}
+      <section className="p-6 sm:p-8 rounded-2xl bg-gradient-to-tr from-red-950/15 via-purple-950/15 to-navy-900 border border-slate-200 dark:border-navy-700/60 space-y-4">
+        <h3 className="text-lg font-bold text-slate-900 dark:text-white">
+          Related Snapdeal Guides &amp; Fulfillment Tools
+        </h3>
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm">
+          <Link
+            href="/blogs/snapdeal-shipping-label-cropper-4x6-thermal-guide"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-red-500 transition-all font-medium flex items-center justify-between"
+          >
+            <span>Snapdeal 4×6 Thermal Label Cropper Guide</span>
+            <span className="text-cyan-500">→</span>
+          </Link>
+          <Link
+            href="/remove-tax-invoice-from-shipping-label"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-red-500 transition-all font-medium flex items-center justify-between"
+          >
+            <span>Remove GST Tax Invoice Automatically</span>
+            <span className="text-cyan-500">→</span>
+          </Link>
+          <Link
+            href="/sku-courier-label-sorter"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-red-500 transition-all font-medium flex items-center justify-between"
+          >
+            <span>Delhivery &amp; Shadowfax Label Sorter</span>
+            <span className="text-cyan-500">→</span>
+          </Link>
+          <Link
+            href="/warehouse-picklist-generator"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-red-500 transition-all font-medium flex items-center justify-between"
+          >
+            <span>Snapdeal SKU Picklist CSV Generator</span>
+            <span className="text-cyan-500">→</span>
+          </Link>
         </div>
       </section>
     </div>

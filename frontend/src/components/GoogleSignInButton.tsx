@@ -127,8 +127,8 @@ export const GoogleSignInButton: React.FC<GoogleSignInButtonProps> = ({
                 Google Login aur Drive linking backend me 100% active aur configured hai! Real Google account connect karne ke liye apne <code className="text-cyan-neon font-mono">backend/.env</code> me Google Client ID & Secret paste karein:
               </p>
               <div className="font-mono text-[11px] p-2 rounded bg-navy-900 text-cyan-neon border border-navy-700 space-y-1">
-                <div>GOOGLE_CLIENT_ID="your-client-id.apps.googleusercontent.com"</div>
-                <div>GOOGLE_CLIENT_SECRET="GOCSPX-your-secret"</div>
+                <div>GOOGLE_CLIENT_ID=&quot;your-client-id.apps.googleusercontent.com&quot;</div>
+                <div>GOOGLE_CLIENT_SECRET=&quot;GOCSPX-your-secret&quot;</div>
               </div>
               <p className="text-[11px] text-slate-400">
                 Yeh credentials <a href="https://console.cloud.google.com/apis/credentials" target="_blank" rel="noreferrer" className="text-cyan-neon hover:underline">Google Cloud Console</a> se 1 minute me generate ho jate hain.

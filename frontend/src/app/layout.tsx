@@ -1,34 +1,37 @@
 import type { Metadata } from "next";
+import Script from "next/script";
 import "./globals.css";
 import { AuthProvider } from "@/lib/auth-context";
 import { ThemeProvider } from "@/lib/theme-context";
 
 const siteUrl = process.env.NEXT_PUBLIC_SITE_URL || "https://labelcropper.prayxis.in";
+const gaMeasurementId = process.env.NEXT_PUBLIC_GA_MEASUREMENT_ID;
+const gscVerificationToken = process.env.NEXT_PUBLIC_GSC_VERIFICATION;
 
 export const metadata: Metadata = {
   metadataBase: new URL(siteUrl),
   title: {
-    default: "LabelCropper — #1 Free Meesho & Flipkart Shipping Label Cropper (4×6 Thermal)",
+    default: "Free Shipping Label Cropper for Meesho, Flipkart & Snapdeal (4×6 Thermal) | LabelCropper",
     template: "%s | LabelCropper by Prayxis",
   },
   description:
-    "India's #1 free online shipping label cropper for Meesho, Flipkart, Amazon, and Myntra sellers. 1-click crop A4 PDF to 4x6 thermal roll size, remove customer tax invoices, sort by Valmo, Shadowfax & Ekart, and print with 100% crisp barcodes.",
+    "India's #1 free online 4×6 shipping label cropper for Meesho, Flipkart & Snapdeal sellers. 1-click crop A4 PDFs to 4×6 thermal labels, remove tax invoices, sort by SKU & courier (Valmo, Ekart, Delhivery, Shadowfax), and print crisp barcodes.",
   keywords: [
+    "Shipping label cropper",
     "Meesho label cropper",
     "Flipkart label cropper",
-    "Label cropper",
-    "Shipping label cropper",
+    "Snapdeal label cropper",
+    "Free label cropper 4x6",
     "Meesho shipping label crop 4x6",
     "Crop Meesho label online free",
     "Flipkart shipping label crop online",
+    "Snapdeal shipping label 4x6",
     "Ekart label cropper",
-    "Amazon shipping label cropper",
-    "Free label cropper 4x6",
     "Thermal label generator",
     "Remove tax invoice Meesho",
     "Valmo courier label sorter",
     "Shadowfax Meesho label",
-    "Ekart logistics label crop",
+    "Delhivery label cropper",
     "SKU picklist generator",
     "Thermal 4x6 PDF crop",
   ],
@@ -50,20 +53,27 @@ export const metadata: Metadata = {
     type: "website",
     locale: "en_IN",
     url: siteUrl,
-    title: "LabelCropper — Free Meesho, Flipkart & Amazon Shipping Label Cropper (4×6 Thermal)",
+    title: "Free Shipping Label Cropper for Meesho, Flipkart & Snapdeal (4×6 Thermal) | LabelCropper",
     description:
-      "Instant 1-click vector shipping label cropping, tax invoice removal, Valmo/Shadowfax/Ekart courier sorting, and SKU picklists for 4x6 thermal printers.",
+      "Instant 1-click vector 4×6 shipping label cropping for Meesho, Flipkart & Snapdeal. Remove tax invoices, sort by Valmo/Ekart/Delhivery/Shadowfax, and generate SKU picklists.",
     siteName: "LabelCropper",
   },
   twitter: {
     card: "summary_large_image",
-    title: "LabelCropper — #1 Free Shipping Label Cropper for Indian E-Commerce",
+    title: "Free Shipping Label Cropper — Meesho, Flipkart & Snapdeal (4×6 Thermal)",
     description:
-      "Crop Meesho & Flipkart PDFs to 4x6 thermal labels, remove tax invoices, and group by courier & SKU instantly.",
+      "Crop Meesho, Flipkart & Snapdeal PDFs to 4×6 thermal labels, remove tax invoices, and group by SKU & courier instantly.",
   },
   alternates: {
     canonical: siteUrl,
   },
+  ...(gscVerificationToken
+    ? {
+        verification: {
+          google: gscVerificationToken,
+        },
+      }
+    : {}),
 };
 
 export default function RootLayout({
@@ -75,9 +85,16 @@ export default function RootLayout({
     "@context": "https://schema.org",
     "@graph": [
       {
+        "@type": "WebSite",
+        name: "LabelCropper (LabelFlow)",
+        alternateName: ["LabelFlow", "LabelCropper by Prayxis"],
+        url: siteUrl,
+      },
+      {
         "@type": "SoftwareApplication",
         name: "LabelCropper",
         alternateName: "LabelFlow",
+        url: siteUrl,
         applicationCategory: "BusinessApplication",
         operatingSystem: "Web Browser, Windows, macOS, Android, iOS",
         offers: {
@@ -85,15 +102,8 @@ export default function RootLayout({
           price: "0",
           priceCurrency: "INR",
         },
-        aggregateRating: {
-          "@type": "AggregateRating",
-          ratingValue: "4.9",
-          ratingCount: "1480",
-          bestRating: "5",
-          worstRating: "1",
-        },
         description:
-          "High-speed online shipping label cropper and optimizer for Meesho, Flipkart, Amazon, and Myntra sellers. Automatically crops PDF pages to 4x6 thermal printer format, isolates tax invoices, and organizes labels by SKU and delivery partner (Valmo, Ekart, Shadowfax, Delhivery).",
+          "High-speed online 4x6 shipping label cropper and SKU sorter for Meesho, Flipkart, and Snapdeal sellers. Automatically crops A4 PDFs to 4x6 thermal printer format, removes tax invoices, and groups labels by SKU and delivery partner (Valmo, Ekart, Delhivery, Shadowfax).",
         featureList: [
           "1-Click 4x6 Thermal Label Cropping",
           "Automated Tax Invoice Removal",
@@ -149,6 +159,17 @@ export default function RootLayout({
         />
       </head>
       <body className="min-h-screen selection:bg-cyan-neon selection:text-navy-950 antialiased bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-white transition-colors duration-200">
+        {gaMeasurementId && (
+          <>
+            <Script
+              src={`https://www.googletagmanager.com/gtag/js?id=${gaMeasurementId}`}
+              strategy="afterInteractive"
+            />
+            <Script id="labelflow-ga4-init" strategy="afterInteractive">
+              {`window.dataLayer = window.dataLayer || []; function gtag(){dataLayer.push(arguments);} gtag('js', new Date()); gtag('config', '${gaMeasurementId}', { anonymize_ip: true });`}
+            </Script>
+          </>
+        )}
         <ThemeProvider>
           <AuthProvider>{children}</AuthProvider>
         </ThemeProvider>

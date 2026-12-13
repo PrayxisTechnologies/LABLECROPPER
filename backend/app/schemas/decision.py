@@ -1,7 +1,7 @@
 """Pydantic schemas for SKU intelligence user decisions and ambiguity resolution."""
 
 from datetime import datetime
-from typing import List, Optional
+from typing import Any, Dict, List, Optional
 from pydantic import BaseModel, Field
 
 
@@ -49,13 +49,17 @@ class AmbiguousLabelItem(BaseModel):
 
 
 class ResolveAmbiguityRequest(BaseModel):
-    """Payload to resolve one or more ambiguous labels in a job."""
+    """Payload to resolve one or more ambiguous labels in a job and/or re-apply batch config."""
 
     resolutions: List[SaveDecisionRequest] = Field(
-        ...,
+        default_factory=list,
         description="List of resolutions mapping text snippets to chosen SKUs",
     )
     recompile_output: bool = Field(
         default=True,
         description="Whether to immediately re-sort and re-generate the 4x6 thermal PDF and picklist",
+    )
+    config: Optional[Dict[str, Any]] = Field(
+        default=None,
+        description="Optional batch configuration overrides (sort_by, exclusions, smart_sku_detection) for fast server-side re-compile without re-uploading files.",
     )

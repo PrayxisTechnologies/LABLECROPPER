@@ -44,6 +44,32 @@ class UserSettings(BaseModel):
         default=True,
         description="Automatically backup newly processed batches to linked Google Drive",
     )
+    low_stock_warning_enabled: bool = Field(
+        default=True,
+        description="Show global low stock warning banner across the site when inventory drops below threshold",
+    )
+    default_low_stock_threshold: int = Field(
+        default=10,
+        ge=0,
+        le=100000,
+        description="Default low stock alert threshold for tracked SKUs",
+    )
+    auto_deduct_stock_on_crop: bool = Field(
+        default=True,
+        description="Automatically deduct inventory quantities for each unique order when labels are cropped",
+    )
+    notify_out_of_stock_only: bool = Field(
+        default=False,
+        description="Trigger low-stock banner alerts only when stock reaches 0 units",
+    )
+    duplicate_order_warning_enabled: bool = Field(
+        default=True,
+        description="Show warning alert when duplicate already-printed orders are uploaded",
+    )
+    stock_deduction_toast_enabled: bool = Field(
+        default=True,
+        description="Show live stock deduction & low-stock notifications right after cropping",
+    )
 
 
 class UserSettingsUpdateRequest(BaseModel):
@@ -54,6 +80,12 @@ class UserSettingsUpdateRequest(BaseModel):
     default_picklist: Optional[bool] = None
     sku_matching_sensitivity: Optional[str] = None
     auto_save_to_drive: Optional[bool] = None
+    low_stock_warning_enabled: Optional[bool] = None
+    default_low_stock_threshold: Optional[int] = Field(default=None, ge=0, le=100000)
+    auto_deduct_stock_on_crop: Optional[bool] = None
+    notify_out_of_stock_only: Optional[bool] = None
+    duplicate_order_warning_enabled: Optional[bool] = None
+    stock_deduction_toast_enabled: Optional[bool] = None
 
 
 class UserRegisterRequest(BaseModel):

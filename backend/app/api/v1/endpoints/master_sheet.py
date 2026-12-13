@@ -189,6 +189,12 @@ async def print_single_label_pdf(
         pdf_bytes = single_doc.tobytes(garbage=0, deflate=False)
         single_doc.close()
 
+        # Mark this single label appearance as printed
+        try:
+            await master_sheet_service.mark_job_page_printed(job_id=job_id, page_number=page_number)
+        except Exception:
+            pass
+
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",
@@ -320,6 +326,13 @@ async def print_selected_master_labels(
             )
 
         pdf_bytes = merged_doc.tobytes(garbage=0, deflate=False)
+
+        # Mark selected labels as printed
+        try:
+            await master_sheet_service.mark_labels_printed_by_ids(user_id=user_id, label_ids=payload.label_ids)
+        except Exception:
+            pass
+
         return Response(
             content=pdf_bytes,
             media_type="application/pdf",

@@ -20,6 +20,8 @@ export interface BackendHealthResponse {
   environment: string;
   timestamp: string;
   database_connected?: boolean;
+  database_mode?: string;
+  database_error?: string | null;
   capabilities: {
     pdf_validation: boolean;
     cropping_engine: string;
@@ -138,6 +140,7 @@ export interface SubSkuSummary {
   quantity: number;
   label_count: number;
   courier_partners: string[];
+  page_numbers?: number[];
 }
 
 export interface MainSkuSummary {
@@ -146,6 +149,7 @@ export interface MainSkuSummary {
   label_count: number;
   courier_counts?: Record<string, number>;
   sub_skus: SubSkuSummary[];
+  page_numbers?: number[];
 }
 
 export interface UploadInspectionResponse {
@@ -204,8 +208,25 @@ export interface ProcessingJobResponse {
   all_labels_duplicate?: boolean;
   duplicate_labels?: DuplicateLabelItem[];
   excluded_duplicates_count?: number;
+  total_labels_detected?: number;
+  is_printed?: boolean;
+  printed_at?: string;
   formatted_filename?: string;
   marketplace?: string;
+  stock_deduction_summary?: {
+    enabled?: boolean;
+    deducted_orders?: number;
+    deducted_units?: number;
+    skipped_duplicate_orders?: number;
+    deducted_skus?: Record<string, number>;
+    low_stock_alerts?: Array<{
+      sku_code: string;
+      product_name: string;
+      stock_qty: number;
+      low_stock_threshold: number;
+      status: string;
+    }>;
+  };
   downloads: DownloadLinks;
 }
 
@@ -219,6 +240,12 @@ export interface UserSettings {
   default_picklist: boolean;
   sku_matching_sensitivity: string;
   auto_save_to_drive?: boolean;
+  low_stock_warning_enabled?: boolean;
+  default_low_stock_threshold?: number;
+  auto_deduct_stock_on_crop?: boolean;
+  notify_out_of_stock_only?: boolean;
+  duplicate_order_warning_enabled?: boolean;
+  stock_deduction_toast_enabled?: boolean;
 }
 
 export interface User {
@@ -260,6 +287,10 @@ export interface SKUListResponse {
   total: number;
   page: number;
   size: number;
+  total_skus?: number | null;
+  active_count?: number | null;
+  inactive_count?: number | null;
+  total_keywords?: number | null;
 }
 
 export interface SKUImportResult {
@@ -308,6 +339,8 @@ export interface JobHistoryItem {
   marketplace?: string;
   is_trashed?: boolean;
   trashed_at?: string;
+  is_printed?: boolean;
+  printed_at?: string;
 }
 
 export interface JobHistoryResponse {
@@ -342,6 +375,8 @@ export interface LabelAppearance {
   input_filename?: string;
   page_number: number;
   created_at: string;
+  is_printed?: boolean;
+  printed_at?: string;
 }
 
 export interface MasterLabelItem {
@@ -356,6 +391,8 @@ export interface MasterLabelItem {
   appearances: LabelAppearance[];
   first_processed_at: string;
   last_processed_at: string;
+  is_printed?: boolean;
+  printed_at?: string;
 }
 
 export interface MasterSheetResponse {
@@ -369,4 +406,80 @@ export interface MasterSheetResponse {
   filtered_total?: number;
   marketplace_counts?: Record<string, number>;
   couriers_list: string[];
+}
+
+/* ========================================================
+   STOCK MANAGEMENT & INVENTORY ALERTS
+   ======================================================== */
+
+export interface InventoryItem {
+  id: string;
+  sku_code: string;
+  product_name: string;
+  keywords: string[];
+  stock_qty: number | null;
+  low_stock_threshold: number;
+  track_stock: boolean;
+  unit: string;
+  notes?: string | null;
+  total_deducted_units: number;
+  total_deducted_orders: number;
+  status: "healthy" | "low_stock" | "out_of_stock" | "untracked";
+  last_stock_update_at?: string | null;
+  updated_at?: string | null;
+}
+
+export interface InventorySummaryMetrics {
+  total_skus: number;
+  tracked_skus: number;
+  total_units_in_stock: number;
+  low_stock_count: number;
+  out_of_stock_count: number;
+  total_deducted_units: number;
+  total_deducted_orders: number;
+}
+
+export interface InventoryListResponse {
+  items: InventoryItem[];
+  total: number;
+  summary: InventorySummaryMetrics;
+}
+
+export interface StockAlertItem {
+  id: string;
+  sku_code: string;
+  product_name: string;
+  stock_qty: number;
+  low_stock_threshold: number;
+  unit: string;
+  status: "low_stock" | "out_of_stock";
+}
+
+export interface StockAlertsResponse {
+  warning_enabled: boolean;
+  notify_out_of_stock_only: boolean;
+  low_stock_count: number;
+  out_of_stock_count: number;
+  total_alerts: number;
+  alert_items: StockAlertItem[];
+}
+
+export interface StockTransactionItem {
+  id: string;
+  sku_code: string;
+  transaction_type: "order_deduction" | "restock" | "manual_set" | "initial_stock";
+  delta: number;
+  balance_after: number;
+  order_id?: string | null;
+  marketplace?: string | null;
+  job_id?: string | null;
+  note?: string | null;
+  created_at: string;
+}
+
+export interface StockTransactionsResponse {
+  items: StockTransactionItem[];
+  total: number;
+  page: number;
+  size: number;
 }

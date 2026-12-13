@@ -14,6 +14,7 @@ import { LabelProcessingHistory } from "@/components/LabelProcessingHistory";
 import { DuplicateLabelsAlert } from "@/components/DuplicateLabelsAlert";
 import { QuickLabelSearchModal } from "@/components/QuickLabelSearchModal";
 import { ExtensionSyncPanel } from "@/components/ExtensionSyncPanel";
+import { StockDeductionBanner } from "@/components/StockDeductionBanner";
 import {
   UploadedFileItem,
   ProcessingConfig,
@@ -26,6 +27,7 @@ import {
   checkBackendHealth,
   getDownloadPdfUrl,
   getViewPdfUrl,
+  type JobTelemetry,
   processLabelsOnBackend,
 } from "@/lib/api";
 import {
@@ -37,6 +39,7 @@ import {
   apiTrashJob,
 } from "@/lib/api-auth";
 import { DEFAULT_CONFIG, loadSavedConfig, saveUserConfig } from "@/lib/storage";
+import { trackSeoEvent } from "@/lib/analytics";
 import {
   LocalProcessingItem,
   clearAllLocalHistoryToTrash,
@@ -49,7 +52,7 @@ import {
 } from "@/lib/localHistory";
 
 export default function HomePage() {
-  const { isAuthenticated } = useAuth();
+  const { user, isAuthenticated } = useAuth();
   const [files, setFiles] = useState<UploadedFileItem[]>([]);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [backendVersion, setBackendVersion] = useState<string>("1.0.0");
@@ -58,6 +61,7 @@ export default function HomePage() {
   const [uploadProgress, setUploadProgress] = useState<number>(0);
   const [processingStage, setProcessingStage] = useState<string>("Ready");
   const [activeProcessingFileName, setActiveProcessingFileName] = useState<string>("");
+  const [progressTelemetry, setProgressTelemetry] = useState<JobTelemetry | null>(null);
 
   // Auto-loaded from localStorage (Default: SKU + Delivery partner)
   const [processingConfig, setProcessingConfig] = useState<ProcessingConfig>(DEFAULT_CONFIG);
@@ -173,26 +177,41 @@ export default function HomePage() {
         ? rawFiles[0].name
         : `${rawFiles.length} PDF files (${formatBytes(rawFiles.reduce((acc, f) => acc + f.size, 0))})`;
     setActiveProcessingFileName(displayName);
-    setUploadProgress(20);
-    setProcessingStage("Connecting to cropper engine...");
+    setUploadProgress(1);
+    setProcessingStage("Uploading");
+    setProgressTelemetry(null);
+    trackSeoEvent("label_processing_start", {
+      marketplace: "auto",
+      file_count: rawFiles.length,
+      output_format: configToUse.output_format,
+    });
 
     try {
       const response = await processLabelsOnBackend(
         rawFiles,
         configToUse,
         undefined,
-        (pct, stage) => {
+        (pct, stage, telemetry) => {
           setUploadProgress(pct);
           setProcessingStage(stage);
+          if (telemetry) setProgressTelemetry(telemetry);
         }
       );
 
       setUploadProgress(100);
-      setProcessingStage("✓ Complete! Opening preview...");
+      setProcessingStage("Completed");
       // Short delay for visual polish so user sees 100% completion
       await new Promise((r) => setTimeout(r, 220));
 
       setProcessingResult(response);
+      trackSeoEvent("label_processing_complete", {
+        marketplace: response.marketplace || "Meesho",
+        label_count: response.total_labels_generated,
+        output_format: response.config.output_format,
+      });
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("labelflow-stock-updated"));
+      }
 
       // Auto-save guest / local 48-hour processing history
       const totalBytes = rawFiles.reduce((acc, f) => acc + f.size, 0);
@@ -212,6 +231,7 @@ export default function HomePage() {
         type_badge: response.config.remove_invoice ? "Label Only" : "Full Label",
         download_url: getDownloadPdfUrl(response.job_id),
         view_url: getViewPdfUrl(response.job_id),
+        is_printed: Boolean(response.is_printed),
       };
 
       saveLocalProcessingItem(historyItem);
@@ -408,7 +428,7 @@ export default function HomePage() {
     }
   };
 
-  const handleUpdateBatch = ({
+  const handleUpdateBatch = async ({
     sort,
     excluded_main_skus,
     excluded_skus,
@@ -448,6 +468,29 @@ export default function HomePage() {
     };
     setProcessingConfig(updatedConfig);
     saveUserConfig(updatedConfig);
+
+    // Fast path: recompile directly on server using cached candidate_labels.json (no 96-PDF re-upload!)
+    if (processingResult?.job_id) {
+      setIsProcessing(true);
+      setErrorMessage(null);
+      try {
+        const updated = await apiResolveAmbiguity(
+          processingResult.job_id,
+          [],
+          updatedConfig as unknown as Record<string, unknown>
+        );
+        setProcessingResult(updated);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event("labelflow-stock-updated"));
+        }
+        return;
+      } catch {
+        // Fallback to full re-upload if server job cache expired
+      } finally {
+        setIsProcessing(false);
+      }
+    }
+
     if (files.length > 0) {
       executeProcessing(
         files.map((f) => f.file),
@@ -532,6 +575,14 @@ export default function HomePage() {
             newSku: string;
             keyword: string;
           }>;
+          config?: {
+            sort: SortOption;
+            excluded_main_skus: string[];
+            excluded_skus: string[];
+            excluded_couriers: string[];
+            excluded_marketplaces?: string[];
+            smart_sku_detection?: boolean;
+          };
         }
   ) => {
     if (!processingResult) return;
@@ -546,6 +597,7 @@ export default function HomePage() {
         remember_rule: boolean;
         job_id: string;
       }> = [];
+      let nextConfigPayload: Record<string, unknown> | undefined = undefined;
 
       if ("resolutions" in param && Array.isArray(param.resolutions)) {
         for (const item of param.resolutions) {
@@ -564,6 +616,34 @@ export default function HomePage() {
             });
           }
         }
+        if (param.config) {
+          const updatedConfig: ProcessingConfig = {
+            ...processingConfig,
+            sort_by: param.config.sort,
+            enable_sku_picklist:
+              param.config.sort === "sku" ||
+              param.config.sort === "sku_courier" ||
+              param.config.sort === "marketplace_sku_courier" ||
+              param.config.sort === "sku_marketplace_courier" ||
+              param.config.sort === "courier_sku_marketplace" ||
+              param.config.sort === "courier_marketplace_sku" ||
+              param.config.sort === "sku_courier_marketplace"
+                ? true
+                : processingConfig.enable_sku_picklist,
+            smart_sku_detection:
+              param.config.smart_sku_detection !== undefined
+                ? param.config.smart_sku_detection
+                : processingConfig.smart_sku_detection,
+            excluded_main_skus: param.config.excluded_main_skus,
+            excluded_skus: param.config.excluded_skus,
+            excluded_couriers: param.config.excluded_couriers,
+            excluded_marketplaces: param.config.excluded_marketplaces || [],
+            excluded_order_ids: processingConfig.excluded_order_ids || [],
+          };
+          setProcessingConfig(updatedConfig);
+          saveUserConfig(updatedConfig);
+          nextConfigPayload = updatedConfig as unknown as Record<string, unknown>;
+        }
       } else if ("oldSku" in param) {
         const { oldSku, newSku, keyword } = param;
         const kws = (keyword || oldSku)
@@ -580,9 +660,16 @@ export default function HomePage() {
         }));
       }
 
-      if (finalResolutions.length > 0) {
-        const updated = await apiResolveAmbiguity(processingResult.job_id, finalResolutions);
+      if (finalResolutions.length > 0 || nextConfigPayload) {
+        const updated = await apiResolveAmbiguity(
+          processingResult.job_id,
+          finalResolutions,
+          nextConfigPayload
+        );
         setProcessingResult(updated);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event("labelflow-stock-updated"));
+        }
       }
     } catch (err: unknown) {
       const msg =
@@ -590,6 +677,7 @@ export default function HomePage() {
           ? err.message
           : "Failed to confirm and update SKU.";
       setErrorMessage(msg);
+      throw err;
     } finally {
       setIsProcessing(false);
       setUploadProgress(0);
@@ -625,17 +713,29 @@ export default function HomePage() {
       {/* Active Processing Result: Side-by-Side Workspace (Left = SKU Filters, Right = Generated Label) */}
       {processingResult ? (
         <div className="w-full flex-1 px-2 sm:px-4 lg:px-6 py-2 space-y-4 animate-in fade-in duration-200">
-          {/* Duplicate Orders Detection Banner & Inspector */}
-          <DuplicateLabelsAlert
-            duplicateLabels={processingResult.duplicate_labels || []}
-            allLabelsDuplicate={Boolean(processingResult.all_labels_duplicate)}
-            excludedDuplicatesCount={processingResult.excluded_duplicates_count || 0}
-            totalLabelsGenerated={processingResult.total_labels_generated}
-            onExcludeAllDuplicates={handleExcludeAllDuplicates}
-            onExcludeSelectedDuplicates={handleExcludeSelectedDuplicates}
-            onResetBatch={handleResetBatch}
-            onRestoreDuplicates={handleRestoreDuplicates}
+          {/* Live Stock Deduction Summary Banner */}
+          <StockDeductionBanner
+            user={user}
+            summary={processingResult.stock_deduction_summary}
           />
+
+          {/* Duplicate Orders Detection Banner & Inspector */}
+          {user?.settings?.duplicate_order_warning_enabled !== false && (
+            <DuplicateLabelsAlert
+              duplicateLabels={processingResult.duplicate_labels || []}
+              allLabelsDuplicate={Boolean(processingResult.all_labels_duplicate)}
+              excludedDuplicatesCount={processingResult.excluded_duplicates_count || 0}
+              totalLabelsGenerated={processingResult.total_labels_generated}
+              totalBatchLabels={
+                processingResult.total_labels_detected ||
+                processingResult.total_labels_generated + (processingResult.excluded_duplicates_count || 0)
+              }
+              onExcludeAllDuplicates={handleExcludeAllDuplicates}
+              onExcludeSelectedDuplicates={handleExcludeSelectedDuplicates}
+              onResetBatch={handleResetBatch}
+              onRestoreDuplicates={handleRestoreDuplicates}
+            />
+          )}
 
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-5 items-stretch">
             {/* Left Side: SKU Filters, Delivery Partners & Sort Controls (Half Screen: 6/12) */}
@@ -667,6 +767,14 @@ export default function HomePage() {
               <LabelPreviewer
                 result={processingResult}
                 onReset={handleResetBatch}
+                onPrintTriggered={(printedJobId) => {
+                  setLocalHistory(getLocalProcessingHistory());
+                  setProcessingResult((prev) =>
+                    prev && prev.job_id === printedJobId
+                      ? { ...prev, is_printed: true }
+                      : prev
+                  );
+                }}
               />
             </div>
           </div>
@@ -689,20 +797,20 @@ export default function HomePage() {
           >
             {/* Hero Left Content */}
             <div className="lg:col-span-7 space-y-4">
-              <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-cyan-neon/10 border border-cyan-neon/30 text-xs font-semibold text-cyan-neon">
+              <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-cyan-neon/10 border border-cyan-neon/30 text-xs font-semibold text-cyan-700 dark:text-cyan-neon">
                 <span className="w-2 h-2 rounded-full bg-cyan-neon shadow-[0_0_8px_rgba(0,209,255,0.8)]" />
-                <span>#1 Meesho Label Cropper Online</span>
+                <span>#1 Free Online 4×6 Shipping Label Cropper</span>
               </div>
 
               <h1 className="text-3xl sm:text-5xl font-extrabold tracking-tight text-slate-900 dark:text-white leading-tight">
-                Meesho Shipping Label Cropper,{" "}
+                Meesho, Flipkart &amp; Snapdeal{" "}
                 <span className="text-transparent bg-clip-text bg-gradient-to-r from-cyan-600 via-cyan-dim to-purple-brand dark:from-cyan-neon dark:via-cyan-dim dark:to-purple-brand">
-                  Ready to Print
+                  Label Cropper Online
                 </span>
               </h1>
 
               <p className="text-base sm:text-lg text-slate-600 dark:text-slate-300 max-w-xl leading-relaxed">
-                Free online Meesho label cropper. Crop Meesho PDF labels to 4×6 thermal printer size, safely remove tax invoices, and group orders by SKU & Delivery Partner (Valmo, Shadowfax, Xpressbees).
+                Free all-in-one shipping label cropper for Indian e-commerce sellers. Convert bulk A4 PDFs to 4×6 thermal roll labels, auto-remove tax invoices, and sort by SKU &amp; courier partner (Valmo, Ekart, Delhivery, Shadowfax).
               </p>
 
               <div className="flex flex-wrap items-center gap-3 pt-2">
@@ -761,11 +869,13 @@ export default function HomePage() {
                 <Link href="/snapdeal-label-cropper" className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-navy-800 hover:bg-cyan-50 dark:hover:bg-cyan-neon/15 hover:text-cyan-600 dark:hover:text-cyan-neon font-medium transition-colors border border-slate-200 dark:border-navy-700">
                   Snapdeal
                 </Link>
-                <Link href="/amazon" className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-navy-800 hover:bg-cyan-50 dark:hover:bg-cyan-neon/15 hover:text-cyan-600 dark:hover:text-cyan-neon font-medium transition-colors border border-slate-200 dark:border-navy-700">
-                  Amazon
+                <Link href="/amazon" className="px-2.5 py-1 rounded-lg bg-slate-100/70 dark:bg-navy-800/60 hover:bg-amber-50 dark:hover:bg-amber-500/10 font-medium transition-colors border border-slate-200 dark:border-navy-700 inline-flex items-center space-x-1.5">
+                  <span>Amazon</span>
+                  <span className="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300">Soon</span>
                 </Link>
-                <Link href="/myntra" className="px-2.5 py-1 rounded-lg bg-slate-100 dark:bg-navy-800 hover:bg-cyan-50 dark:hover:bg-cyan-neon/15 hover:text-cyan-600 dark:hover:text-cyan-neon font-medium transition-colors border border-slate-200 dark:border-navy-700">
-                  Myntra
+                <Link href="/myntra" className="px-2.5 py-1 rounded-lg bg-slate-100/70 dark:bg-navy-800/60 hover:bg-amber-50 dark:hover:bg-amber-500/10 font-medium transition-colors border border-slate-200 dark:border-navy-700 inline-flex items-center space-x-1.5">
+                  <span>Myntra</span>
+                  <span className="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300">Soon</span>
                 </Link>
               </div>
             </div>
@@ -932,7 +1042,7 @@ export default function HomePage() {
                 isProcessing={isProcessing}
               />
 
-              {/* PDF Dropzone Target with Live In-Place Upload & Cropping Progress */}
+              {/* PDF Dropzone Target with Live Real-Time Upload & SSE Cropping Progress */}
               <DropZone
                 onFilesSelected={handleFilesSelected}
                 onError={(msg) => setErrorMessage(msg)}
@@ -941,6 +1051,7 @@ export default function HomePage() {
                 progressPercent={uploadProgress}
                 processingStage={processingStage}
                 activeFileName={activeProcessingFileName}
+                telemetry={progressTelemetry}
               />
 
               {/* Staged File List with page counts & remove option */}

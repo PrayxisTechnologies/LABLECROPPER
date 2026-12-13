@@ -7,20 +7,34 @@ import {
   apiExportSkusCsv,
   apiGetSkus,
   apiImportSkusCsv,
-  apiSyncSkusFromJobs,
   apiUpdateSku,
 } from "@/lib/api-auth";
 import { SKUImportResult, UserSKU } from "@/lib/types";
 
+const SKUS_CACHE_PREFIX = "labelflow_skus_cache_v2";
+
+interface SkuSummaryStats {
+  total_skus: number;
+  active_count: number;
+  inactive_count: number;
+  total_keywords: number;
+}
+
 export default function SkusPage() {
   const [skus, setSkus] = useState<UserSKU[]>([]);
   const [total, setTotal] = useState<number>(0);
+  const [summaryStats, setSummaryStats] = useState<SkuSummaryStats>({
+    total_skus: 0,
+    active_count: 0,
+    inactive_count: 0,
+    total_keywords: 0,
+  });
   const [page, setPage] = useState<number>(1);
   const [search, setSearch] = useState<string>("");
   const [filterActive, setFilterActive] = useState<string>("all");
   const [loading, setLoading] = useState<boolean>(true);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [isSyncing, setIsSyncing] = useState<boolean>(false);
+  const [isExporting, setIsExporting] = useState<boolean>(false);
   const [syncSuccessMessage, setSyncSuccessMessage] = useState<string | null>(null);
 
   // Add / Edit Modal State (Parent SKU & Multiple Values / Sub-SKUs)
@@ -44,10 +58,75 @@ export default function SkusPage() {
   const [importResult, setImportResult] = useState<SKUImportResult | null>(null);
   const [importError, setImportError] = useState<string | null>(null);
 
+  // Collapsible dropdown state for SKU Matching Values
+  const [expandedSkuIds, setExpandedSkuIds] = useState<Record<string, boolean>>({});
+  const [kwFilterMap, setKwFilterMap] = useState<Record<string, string>>({});
+
+  const toggleSkuExpand = (skuId: string) => {
+    setExpandedSkuIds((prev) => ({
+      ...prev,
+      [skuId]: !prev[skuId],
+    }));
+  };
+
+  const findDuplicateSkuMatch = (candidateName: string): UserSKU | undefined => {
+    const normalized = candidateName.trim().replace(/\s+/g, " ").toLowerCase();
+    if (!normalized) return undefined;
+    return skus.find(
+      (s) =>
+        s.id !== editingSku?.id &&
+        s.sku_code.trim().replace(/\s+/g, " ").toLowerCase() === normalized
+    );
+  };
+
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const loadSkus = async () => {
-    setLoading(true);
+  const getCacheKey = (act: string, p: number) => `${SKUS_CACHE_PREFIX}_${act}_${p}`;
+
+  const computeFallbackStats = (itemsList: UserSKU[], fallbackTotal: number): SkuSummaryStats => {
+    const active = itemsList.filter((s) => s.is_active !== false).length;
+    const inactive = itemsList.filter((s) => s.is_active === false).length;
+    const kwCount = itemsList.reduce(
+      (sum, s) => sum + (s.keywords && s.keywords.length > 0 ? s.keywords.length : 1),
+      0
+    );
+    return {
+      total_skus: fallbackTotal || itemsList.length,
+      active_count: active,
+      inactive_count: inactive,
+      total_keywords: kwCount,
+    };
+  };
+
+  const loadSkus = async (options?: { silent?: boolean }) => {
+    const canUseCache = !search.trim() && typeof window !== "undefined";
+    let hasCached = false;
+    if (canUseCache && !options?.silent) {
+      try {
+        const raw = sessionStorage.getItem(getCacheKey(filterActive, page));
+        if (raw) {
+          const parsed = JSON.parse(raw) as {
+            items: UserSKU[];
+            total: number;
+            stats?: SkuSummaryStats;
+          };
+          if (Array.isArray(parsed.items)) {
+            setSkus(parsed.items);
+            setTotal(parsed.total || parsed.items.length);
+            setSummaryStats(
+              parsed.stats || computeFallbackStats(parsed.items, parsed.total)
+            );
+            setLoading(false);
+            hasCached = true;
+          }
+        }
+      } catch {
+        // Ignore malformed cache
+      }
+    }
+    if (!hasCached && !options?.silent) {
+      setLoading(true);
+    }
     setActionError(null);
     try {
       const activeParam =
@@ -60,15 +139,37 @@ export default function SkusPage() {
       const res = await apiGetSkus({
         search: search.trim() || undefined,
         is_active: activeParam,
+        include_inactive: filterActive === "all",
+        include_stats: true,
         page,
         size: 25,
       });
+      const fallbackStats = computeFallbackStats(res.items, res.total);
+      const nextStats: SkuSummaryStats = {
+        total_skus: res.total_skus ?? fallbackStats.total_skus,
+        active_count: res.active_count ?? fallbackStats.active_count,
+        inactive_count: res.inactive_count ?? fallbackStats.inactive_count,
+        total_keywords: res.total_keywords ?? fallbackStats.total_keywords,
+      };
       setSkus(res.items);
       setTotal(res.total);
+      setSummaryStats(nextStats);
+      if (canUseCache) {
+        try {
+          sessionStorage.setItem(
+            getCacheKey(filterActive, page),
+            JSON.stringify({ items: res.items, total: res.total, stats: nextStats })
+          );
+        } catch {
+          // Ignore storage quota errors
+        }
+      }
     } catch (err: unknown) {
-      setActionError(
-        err instanceof Error ? err.message : "Failed to load SKU database."
-      );
+      if (!hasCached) {
+        setActionError(
+          err instanceof Error ? err.message : "Failed to load SKU database."
+        );
+      }
     } finally {
       setLoading(false);
     }
@@ -203,9 +304,17 @@ export default function SkusPage() {
     if (e) e.preventDefault();
     setModalError(null);
 
-    const cleanSku = skuCode.trim();
+    const cleanSku = skuCode.trim().replace(/\s+/g, " ");
     if (!cleanSku) {
       setModalError("SKU Name is required.");
+      return;
+    }
+
+    const existingDuplicate = findDuplicateSkuMatch(cleanSku);
+    if (existingDuplicate) {
+      setModalError(
+        `SKU '${cleanSku}' already exists (as '${existingDuplicate.sku_code}')! Duplicate SKUs of the same name are not allowed — please edit the existing SKU instead.`
+      );
       return;
     }
 
@@ -248,7 +357,7 @@ export default function SkusPage() {
       }
       setTimeout(() => setSyncSuccessMessage(null), 4000);
       setModalOpen(false);
-      loadSkus();
+      await loadSkus({ silent: true });
     } catch (err: unknown) {
       setModalError(
         err instanceof Error ? err.message : "Failed to save SKU definition."
@@ -269,7 +378,7 @@ export default function SkusPage() {
     }
     try {
       await apiDeleteSku(sku.id);
-      loadSkus();
+      await loadSkus({ silent: true });
     } catch (err: unknown) {
       setActionError(
         err instanceof Error ? err.message : "Failed to delete SKU."
@@ -281,7 +390,7 @@ export default function SkusPage() {
   const handleToggleActive = async (sku: UserSKU) => {
     try {
       await apiUpdateSku(sku.id, { is_active: !sku.is_active });
-      loadSkus();
+      await loadSkus({ silent: true });
     } catch (err: unknown) {
       setActionError(
         err instanceof Error ? err.message : "Failed to update SKU status."
@@ -291,6 +400,8 @@ export default function SkusPage() {
 
   // CSV Export
   const handleExportCsv = async () => {
+    setActionError(null);
+    setIsExporting(true);
     try {
       const blob = await apiExportSkusCsv();
       const url = window.URL.createObjectURL(blob);
@@ -300,11 +411,32 @@ export default function SkusPage() {
       document.body.appendChild(a);
       a.click();
       a.remove();
+      setTimeout(() => window.URL.revokeObjectURL(url), 1000);
+      setSyncSuccessMessage("✓ Personal SKUs exported to CSV!");
+      setTimeout(() => setSyncSuccessMessage(null), 4000);
     } catch (err: unknown) {
       setActionError(
         err instanceof Error ? err.message : "Failed to export SKU database."
       );
+    } finally {
+      setIsExporting(false);
     }
+  };
+
+  const handleDownloadSampleCsv = () => {
+    const sample =
+      "sku_code,keywords,is_active\n" +
+      '"GREEN","GREEN; green; Po10Green",true\n' +
+      '"BROWN","BROWN; brown; RospackPck10.sk041",true\n';
+    const blob = new Blob([sample], { type: "text/csv;charset=utf-8;" });
+    const url = window.URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "labelflow_skus_sample.csv";
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => window.URL.revokeObjectURL(url), 1000);
   };
 
   // CSV Import
@@ -319,31 +451,17 @@ export default function SkusPage() {
     try {
       const result = await apiImportSkusCsv(importFile);
       setImportResult(result);
-      loadSkus();
+      await loadSkus({ silent: true });
+      setSyncSuccessMessage(
+        `✓ CSV imported (${result.imported_count} added, ${result.updated_count} updated)!`
+      );
+      setTimeout(() => setSyncSuccessMessage(null), 5000);
     } catch (err: unknown) {
       setImportError(
         err instanceof Error ? err.message : "CSV import failed."
       );
     } finally {
       setImportLoading(false);
-    }
-  };
-
-  const handleSyncFromBatches = async () => {
-    setIsSyncing(true);
-    setActionError(null);
-    setSyncSuccessMessage(null);
-    try {
-      const res = await apiSyncSkusFromJobs();
-      setSyncSuccessMessage(res.message);
-      await loadSkus();
-      setTimeout(() => setSyncSuccessMessage(null), 5000);
-    } catch (err: unknown) {
-      setActionError(
-        err instanceof Error ? err.message : "Failed to sync SKUs from processing batches."
-      );
-    } finally {
-      setIsSyncing(false);
     }
   };
 
@@ -361,34 +479,16 @@ export default function SkusPage() {
             </span>
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-            Manage your SKU &amp; Matching Keyword pairs to automatically identify and group products on Meesho labels
+            Manage your Personal SKUs &amp; Matching Keywords for label grouping
           </p>
         </div>
 
         <div className="flex items-center space-x-2 flex-wrap">
           <button
             type="button"
-            onClick={handleSyncFromBatches}
-            disabled={isSyncing}
-            className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-white dark:bg-navy-900 border border-cyan-500/40 dark:border-cyan-neon/40 hover:border-cyan-500 dark:hover:border-cyan-neon text-cyan-700 dark:text-cyan-neon hover:text-cyan-800 dark:hover:text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
-            title="Scan uploaded batches and import any detected SKUs"
-          >
-            <svg
-              className={`w-4 h-4 ${isSyncing ? "animate-spin" : ""}`}
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              strokeWidth="2"
-            >
-              <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67" />
-            </svg>
-            <span>{isSyncing ? "Syncing..." : "Sync from Batches"}</span>
-          </button>
-
-          <button
-            type="button"
             onClick={handleExportCsv}
-            className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-white dark:bg-navy-900 border border-slate-200 dark:border-navy-700 hover:border-slate-400 dark:hover:border-slate-500 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white text-xs font-semibold shadow-sm transition-colors"
+            disabled={isExporting}
+            className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-white dark:bg-navy-900 border border-slate-200 dark:border-navy-700 hover:border-slate-400 dark:hover:border-slate-500 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer disabled:opacity-60"
             title="Download CSV backup of all personal SKUs"
           >
             <svg className="w-4 h-4 text-slate-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
@@ -396,7 +496,7 @@ export default function SkusPage() {
               <polyline points="7 10 12 15 17 10" />
               <line x1="12" y1="15" x2="12" y2="3" />
             </svg>
-            <span>Export CSV</span>
+            <span>{isExporting ? "Exporting..." : "Export CSV"}</span>
           </button>
 
           <button
@@ -407,7 +507,7 @@ export default function SkusPage() {
               setImportResult(null);
               setImportError(null);
             }}
-            className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-white dark:bg-navy-900 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 dark:hover:border-cyan-neon/50 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white text-xs font-semibold shadow-sm transition-colors"
+            className="inline-flex items-center space-x-1.5 px-3 py-2 rounded-xl bg-white dark:bg-navy-900 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 dark:hover:border-cyan-neon/50 text-slate-700 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white text-xs font-semibold shadow-sm transition-colors cursor-pointer"
           >
             <svg className="w-4 h-4 text-cyan-600 dark:text-cyan-neon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4" />
@@ -420,7 +520,7 @@ export default function SkusPage() {
           <button
             type="button"
             onClick={handleOpenCreate}
-            className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-cyan-500 dark:bg-gradient-to-r dark:from-cyan-neon dark:to-cyan-400 text-white dark:text-navy-950 font-bold text-xs shadow-sm dark:shadow-glow hover:bg-cyan-600 dark:hover:opacity-95 transition-all active:scale-95"
+            className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-cyan-500 dark:bg-gradient-to-r dark:from-cyan-neon dark:to-cyan-400 text-white dark:text-navy-950 font-bold text-xs shadow-sm dark:shadow-glow hover:bg-cyan-600 dark:hover:opacity-95 transition-all active:scale-95 cursor-pointer"
           >
             <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
               <line x1="12" y1="5" x2="12" y2="19" />
@@ -441,10 +541,93 @@ export default function SkusPage() {
       )}
 
       {actionError && (
-        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs shadow-sm">
-          {actionError}
+        <div className="p-3 rounded-xl bg-rose-50 dark:bg-rose-500/10 border border-rose-200 dark:border-rose-500/30 text-rose-700 dark:text-rose-300 text-xs shadow-sm flex items-center justify-between gap-3">
+          <span>{actionError}</span>
+          <button
+            type="button"
+            onClick={() => loadSkus()}
+            className="px-3 py-1 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-bold text-[11px] cursor-pointer shrink-0"
+          >
+            Retry
+          </button>
         </div>
       )}
+
+      {/* SKU Summary Metrics (Total / Active / Inactive / Matching Values) */}
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-3.5">
+        <button
+          type="button"
+          onClick={() => {
+            setFilterActive("all");
+            setPage(1);
+          }}
+          className={`text-left p-4 rounded-2xl bg-white dark:bg-navy-900 border transition-all shadow-sm cursor-pointer ${
+            filterActive === "all"
+              ? "border-cyan-500/60 dark:border-cyan-neon/50 ring-1 ring-cyan-500/20"
+              : "border-slate-200 dark:border-navy-800 hover:border-cyan-500/40"
+          }`}
+        >
+          <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+            Total Personal SKUs
+          </span>
+          <div className="mt-1.5 text-2xl font-black text-slate-900 dark:text-white">
+            {summaryStats.total_skus}
+          </div>
+          <span className="text-[10px] text-slate-400">Defined parent SKUs</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setFilterActive("active");
+            setPage(1);
+          }}
+          className={`text-left p-4 rounded-2xl bg-white dark:bg-navy-900 border transition-all shadow-sm cursor-pointer ${
+            filterActive === "active"
+              ? "border-emerald-500/60 dark:border-emerald-400/50 ring-1 ring-emerald-500/20"
+              : "border-emerald-200 dark:border-emerald-500/25 hover:border-emerald-400/60"
+          }`}
+        >
+          <span className="text-[11px] font-semibold text-emerald-700 dark:text-emerald-300">
+            Active SKUs
+          </span>
+          <div className="mt-1.5 text-2xl font-black text-emerald-600 dark:text-emerald-400">
+            {summaryStats.active_count}
+          </div>
+          <span className="text-[10px] text-slate-400">Auto-matching enabled</span>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => {
+            setFilterActive("inactive");
+            setPage(1);
+          }}
+          className={`text-left p-4 rounded-2xl bg-white dark:bg-navy-900 border transition-all shadow-sm cursor-pointer ${
+            filterActive === "inactive"
+              ? "border-amber-500/60 dark:border-amber-400/50 ring-1 ring-amber-500/20"
+              : "border-slate-200 dark:border-navy-800 hover:border-amber-400/50"
+          }`}
+        >
+          <span className="text-[11px] font-semibold text-amber-700 dark:text-amber-300">
+            Inactive SKUs
+          </span>
+          <div className="mt-1.5 text-2xl font-black text-amber-600 dark:text-amber-400">
+            {summaryStats.inactive_count}
+          </div>
+          <span className="text-[10px] text-slate-400">Paused from matching</span>
+        </button>
+
+        <div className="p-4 rounded-2xl bg-white dark:bg-navy-900 border border-slate-200 dark:border-navy-800 shadow-sm">
+          <span className="text-[11px] font-semibold text-slate-500 dark:text-slate-400">
+            Total Matching Values
+          </span>
+          <div className="mt-1.5 text-2xl font-black text-cyan-600 dark:text-cyan-neon">
+            {summaryStats.total_keywords}
+          </div>
+          <span className="text-[10px] text-slate-400">Keywords mapped across SKUs</span>
+        </div>
+      </div>
 
       {/* Filter and Search Bar */}
       <div className="bg-white dark:bg-navy-900 border border-slate-200 dark:border-navy-800 rounded-2xl p-4 flex flex-col sm:flex-row items-center justify-between gap-3 shadow-sm">
@@ -464,7 +647,7 @@ export default function SkusPage() {
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search by SKU, product name, or keyword..."
+              placeholder="Search by SKU or keyword..."
               className="w-full pl-9 pr-3.5 py-2 rounded-xl bg-slate-50 dark:bg-navy-950 border border-slate-300 dark:border-navy-700 text-slate-900 dark:text-white placeholder-slate-400 dark:placeholder-slate-500 text-xs focus:outline-none focus:border-cyan-500 dark:focus:border-cyan-neon transition-colors"
             />
           </div>
@@ -517,28 +700,23 @@ export default function SkusPage() {
             <div className="mt-4 flex flex-wrap items-center justify-center gap-2.5">
               <button
                 type="button"
-                onClick={handleSyncFromBatches}
-                disabled={isSyncing}
+                onClick={handleOpenCreate}
                 className="inline-flex items-center space-x-1.5 px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-neon to-purple-brand text-navy-950 font-extrabold text-xs shadow-glow hover:opacity-95 transition-all cursor-pointer"
               >
-                <svg
-                  className={`w-4 h-4 ${isSyncing ? "animate-spin" : ""}`}
-                  viewBox="0 0 24 24"
-                  fill="none"
-                  stroke="currentColor"
-                  strokeWidth="2"
-                >
-                  <path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67" />
-                </svg>
-                <span>{isSyncing ? "Syncing SKUs..." : "Sync SKUs from Uploaded Batches"}</span>
+                <span>+ Add Personal SKU</span>
               </button>
 
               <button
                 type="button"
-                onClick={handleOpenCreate}
+                onClick={() => {
+                  setImportModalOpen(true);
+                  setImportFile(null);
+                  setImportResult(null);
+                  setImportError(null);
+                }}
                 className="inline-flex items-center space-x-1.5 px-3.5 py-2 rounded-xl bg-navy-800 hover:bg-navy-700 text-slate-200 font-bold text-xs border border-navy-700 transition-all cursor-pointer"
               >
-                <span>Add SKU Manually</span>
+                <span>Import CSV</span>
               </button>
             </div>
           </div>
@@ -547,7 +725,7 @@ export default function SkusPage() {
             <table className="w-full text-left border-collapse text-xs">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-navy-800 text-slate-600 dark:text-slate-400 font-semibold bg-slate-50/80 dark:bg-navy-950/40">
-                  <th className="py-3 px-4">Parent SKU (Key)</th>
+                  <th className="py-3 px-4">SKU</th>
                   <th className="py-3 px-4">Matching Values / Sub-SKUs</th>
                   <th className="py-3 px-4">Status</th>
                   <th className="py-3 px-4 text-right">Actions</th>
@@ -559,31 +737,122 @@ export default function SkusPage() {
                     sku.keywords && sku.keywords.length > 0
                       ? sku.keywords
                       : [sku.sku_code];
+                  const isExpanded = Boolean(expandedSkuIds[sku.id]);
+                  const kwSearch = (kwFilterMap[sku.id] || "").trim().toLowerCase();
+                  const filteredKwList = kwSearch
+                    ? kwList.filter((k) => k.toLowerCase().includes(kwSearch))
+                    : kwList;
+                  const previewKws = kwList.slice(0, 2);
+                  const hiddenCount = Math.max(0, kwList.length - previewKws.length);
+
                   return (
                     <tr
                       key={sku.id}
                       className="hover:bg-slate-50/80 dark:hover:bg-navy-800/30 transition-colors"
                     >
                       {/* SKU Name */}
-                      <td className="py-3.5 px-4 font-mono font-bold text-cyan-700 dark:text-cyan-neon text-sm align-top">
+                      <td className="py-3.5 px-4 font-mono font-bold text-cyan-700 dark:text-cyan-neon text-sm align-top whitespace-nowrap">
                         {sku.sku_code}
                       </td>
 
-                      {/* Matching Keyword / Multiple Values */}
+                      {/* Matching Keyword / Multiple Values (Collapsible Dropdown) */}
                       <td className="py-3.5 px-4 align-top">
-                        <div className="flex flex-wrap items-center gap-1.5 max-w-xl">
-                          <span className="inline-flex items-center px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 dark:bg-navy-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-navy-700">
-                            {kwList.length} {kwList.length === 1 ? "Value" : "Values"}
-                          </span>
-                          {kwList.map((kw, idx) => (
-                            <span
-                              key={idx}
-                              className="inline-flex items-center px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-navy-950 border border-slate-200 dark:border-cyan-neon/30 text-slate-800 dark:text-cyan-300 font-mono text-xs hover:border-cyan-500 dark:hover:border-cyan-neon transition-colors"
+                        <div className="max-w-2xl">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => toggleSkuExpand(sku.id)}
+                              aria-expanded={isExpanded}
+                              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-xs font-semibold border transition-all cursor-pointer ${
+                                isExpanded
+                                  ? "bg-cyan-500/15 text-cyan-700 dark:text-cyan-neon border-cyan-500/40 shadow-sm"
+                                  : "bg-slate-100 dark:bg-navy-800/90 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-navy-700 hover:border-cyan-500/50 dark:hover:border-cyan-neon/50"
+                              }`}
                             >
-                              <span className="text-slate-400 dark:text-slate-500 text-[10px] mr-1">#</span>
-                              <span className="font-semibold">{kw}</span>
-                            </span>
-                          ))}
+                              <span>
+                                {kwList.length} {kwList.length === 1 ? "Value" : "Values"}
+                              </span>
+                              <span className="text-[10px] opacity-75">
+                                {isExpanded ? "Hide" : "View"}
+                              </span>
+                              <svg
+                                className={`w-3.5 h-3.5 transition-transform duration-150 ${
+                                  isExpanded ? "rotate-180" : ""
+                                }`}
+                                viewBox="0 0 24 24"
+                                fill="none"
+                                stroke="currentColor"
+                                strokeWidth="2.5"
+                              >
+                                <polyline points="6 9 12 15 18 9" />
+                              </svg>
+                            </button>
+
+                            {!isExpanded && (
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                {previewKws.map((kw, idx) => (
+                                  <span
+                                    key={idx}
+                                    className="inline-flex items-center px-2 py-0.5 rounded-lg bg-slate-100 dark:bg-navy-950 border border-slate-200 dark:border-cyan-neon/25 text-slate-800 dark:text-cyan-300 font-mono text-xs"
+                                  >
+                                    <span className="text-slate-400 dark:text-slate-500 text-[10px] mr-1">#</span>
+                                    <span className="font-semibold">{kw}</span>
+                                  </span>
+                                ))}
+                                {hiddenCount > 0 && (
+                                  <button
+                                    type="button"
+                                    onClick={() => toggleSkuExpand(sku.id)}
+                                    className="inline-flex items-center px-2 py-0.5 rounded-lg text-[11px] font-medium bg-cyan-500/10 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-500/20 border border-cyan-500/25 transition-colors cursor-pointer"
+                                  >
+                                    +{hiddenCount} more
+                                  </button>
+                                )}
+                              </div>
+                            )}
+                          </div>
+
+                          {isExpanded && (
+                            <div className="mt-2.5 p-3 rounded-xl bg-slate-50 dark:bg-navy-950/90 border border-slate-200 dark:border-navy-700 shadow-inner space-y-2.5">
+                              {kwList.length > 6 && (
+                                <div className="flex items-center justify-between gap-2">
+                                  <input
+                                    type="text"
+                                    value={kwFilterMap[sku.id] || ""}
+                                    onChange={(e) =>
+                                      setKwFilterMap((prev) => ({
+                                        ...prev,
+                                        [sku.id]: e.target.value,
+                                      }))
+                                    }
+                                    placeholder={`Filter ${kwList.length} matching values...`}
+                                    className="w-full max-w-xs px-2.5 py-1.5 rounded-lg bg-white dark:bg-navy-900 border border-slate-300 dark:border-navy-700 text-xs text-slate-900 dark:text-white placeholder-slate-400 focus:outline-none focus:border-cyan-500 dark:focus:border-cyan-neon"
+                                  />
+                                  <span className="text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                    Showing {filteredKwList.length} of {kwList.length}
+                                  </span>
+                                </div>
+                              )}
+
+                              <div className="flex flex-wrap items-center gap-1.5 max-h-60 overflow-y-auto pr-1">
+                                {filteredKwList.length > 0 ? (
+                                  filteredKwList.map((kw, idx) => (
+                                    <span
+                                      key={idx}
+                                      className="inline-flex items-center px-2 py-0.5 rounded-lg bg-white dark:bg-navy-900 border border-slate-200 dark:border-cyan-neon/30 text-slate-800 dark:text-cyan-300 font-mono text-xs hover:border-cyan-500 dark:hover:border-cyan-neon transition-colors"
+                                    >
+                                      <span className="text-slate-400 dark:text-slate-500 text-[10px] mr-1">#</span>
+                                      <span className="font-semibold">{kw}</span>
+                                    </span>
+                                  ))
+                                ) : (
+                                  <span className="text-xs text-slate-400 italic">
+                                    No matching values for &ldquo;{kwFilterMap[sku.id]}&rdquo;.
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </td>
 
@@ -714,7 +983,10 @@ export default function SkusPage() {
                   type="text"
                   required
                   value={skuCode}
-                  onChange={(e) => setSkuCode(e.target.value)}
+                  onChange={(e) => {
+                    setSkuCode(e.target.value);
+                    if (modalError) setModalError(null);
+                  }}
                   onKeyDown={(e) => {
                     if (e.key === "Enter" || e.code === "Enter" || e.keyCode === 13) {
                       e.preventDefault();
@@ -724,6 +996,26 @@ export default function SkusPage() {
                   placeholder="e.g. GREEN, ROSPACK_80ML, BROWN_BOX"
                   className="w-full px-3.5 py-2.5 rounded-xl bg-navy-950 border border-navy-700 text-white font-mono text-sm placeholder-slate-500 focus:outline-none focus:border-cyan-neon transition-colors"
                 />
+                {(() => {
+                  const liveDup = findDuplicateSkuMatch(skuCode);
+                  if (!liveDup) return null;
+                  return (
+                    <div className="mt-2 p-2.5 rounded-xl bg-rose-500/10 border border-rose-500/30 text-rose-300 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                      <span>
+                        ⚠ SKU <strong>&ldquo;{liveDup.sku_code}&rdquo;</strong> already exists — duplicate SKUs are not allowed.
+                      </span>
+                      {!editingSku && (
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEdit(liveDup)}
+                          className="px-2 py-0.5 rounded-lg bg-cyan-neon/15 border border-cyan-neon/40 text-cyan-neon hover:bg-cyan-neon/25 font-semibold cursor-pointer"
+                        >
+                          Edit existing &ldquo;{liveDup.sku_code}&rdquo;
+                        </button>
+                      )}
+                    </div>
+                  );
+                })()}
                 <p className="text-[11px] text-slate-400 mt-1">
                   The unified SKU name that will appear in your cropped labels summary &amp; packing lists.
                 </p>
@@ -928,16 +1220,19 @@ export default function SkusPage() {
                   accept=".csv,text/csv"
                   ref={fileInputRef}
                   onChange={(e) => {
+                    setImportError(null);
+                    setImportResult(null);
                     if (e.target.files && e.target.files[0]) {
                       setImportFile(e.target.files[0]);
                     }
+                    e.target.value = "";
                   }}
                   className="hidden"
                 />
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
-                  className="px-4 py-2 rounded-xl bg-navy-800 hover:bg-navy-700 text-cyan-neon font-semibold text-xs border border-navy-700 transition-colors"
+                  className="px-4 py-2 rounded-xl bg-navy-800 hover:bg-navy-700 text-cyan-neon font-semibold text-xs border border-navy-700 transition-colors cursor-pointer"
                 >
                   Choose CSV File
                 </button>
@@ -947,15 +1242,24 @@ export default function SkusPage() {
                       Selected: {importFile.name} ({(importFile.size / 1024).toFixed(1)} KB)
                     </span>
                   ) : (
-                    "Upload a .csv file containing your inventory catalog"
+                    "Upload a .csv file containing your personal SKU catalog"
                   )}
                 </p>
               </div>
 
-              <div className="p-3 rounded-xl bg-navy-950/70 border border-navy-800 text-[11px] text-slate-400 space-y-1">
-                <p className="font-bold text-slate-300">Expected CSV Header Columns:</p>
+              <div className="p-3 rounded-xl bg-navy-950/70 border border-navy-800 text-[11px] text-slate-400 space-y-1.5">
+                <div className="flex items-center justify-between">
+                  <p className="font-bold text-slate-300">Expected CSV Header Columns:</p>
+                  <button
+                    type="button"
+                    onClick={handleDownloadSampleCsv}
+                    className="text-cyan-neon hover:underline font-semibold cursor-pointer"
+                  >
+                    Download Sample CSV
+                  </button>
+                </div>
                 <p className="font-mono text-[10px] text-cyan-neon/90">
-                  sku_code, keywords (or keyword)
+                  sku_code, keywords (or keyword), is_active
                 </p>
                 <p>
                   * Example: A row with &quot;GREEN, GREEN; Po10Green; 074&quot; maps any label containing any of those keywords to SKU &quot;GREEN&quot;.
@@ -966,16 +1270,16 @@ export default function SkusPage() {
                 <button
                   type="button"
                   onClick={() => setImportModalOpen(false)}
-                  className="px-4 py-2 rounded-xl bg-navy-800 hover:bg-navy-700 text-slate-300 text-xs font-semibold"
+                  className="px-4 py-2 rounded-xl bg-navy-800 hover:bg-navy-700 text-slate-300 text-xs font-semibold cursor-pointer"
                 >
                   Close
                 </button>
                 <button
                   type="submit"
                   disabled={!importFile || importLoading}
-                  className="px-5 py-2 rounded-xl bg-cyan-neon text-navy-950 font-bold text-xs shadow-glow hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="px-5 py-2 rounded-xl bg-cyan-neon text-navy-950 font-bold text-xs shadow-glow hover:opacity-95 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer"
                 >
-                  {importLoading ? "Processing CSV..." : "Upload & Sync SKUs"}
+                  {importLoading ? "Importing CSV..." : "Upload & Import SKUs"}
                 </button>
               </div>
             </form>

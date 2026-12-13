@@ -104,6 +104,7 @@ export default function HistoryPage() {
           },
           formatted_filename: c.filename,
           marketplace: c.marketplace || "Meesho",
+          has_ambiguity: false,
         }));
         setJobs(initialJobs);
         setTotal(initialJobs.length);
@@ -177,6 +178,7 @@ export default function HistoryPage() {
             },
             formatted_filename: c.filename,
             marketplace: c.marketplace || "Meesho",
+            has_ambiguity: false,
           }))
         );
         setTotal(cachedTrash.length);
@@ -208,6 +210,7 @@ export default function HistoryPage() {
             },
             formatted_filename: c.filename,
             marketplace: c.marketplace || "Meesho",
+            has_ambiguity: false,
           }))
         );
         setTotal(cachedActive.length);
@@ -631,6 +634,17 @@ export default function HistoryPage() {
                           >
                             {job.is_trashed ? "Trashed" : job.status}
                           </span>
+                          {!job.is_trashed && (
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                job.is_printed !== false
+                                  ? "bg-cyan-100 dark:bg-cyan-neon/15 text-cyan-700 dark:text-cyan-neon border border-cyan-300 dark:border-cyan-neon/30"
+                                  : "bg-slate-100 dark:bg-navy-800 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-navy-700"
+                              }`}
+                            >
+                              {job.is_printed !== false ? "✓ Printed" : "Not Printed"}
+                            </span>
+                          )}
                         </div>
                         <span className="text-[10px] text-slate-400 dark:text-slate-500 block mt-0.5">
                           {job.total_files} input PDF document(s)

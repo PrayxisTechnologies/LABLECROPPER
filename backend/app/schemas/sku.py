@@ -49,6 +49,10 @@ class SKUListResponse(BaseModel):
     total: int
     page: int
     size: int
+    total_skus: Optional[int] = None
+    active_count: Optional[int] = None
+    inactive_count: Optional[int] = None
+    total_keywords: Optional[int] = None
 
 
 class SKUImportResult(BaseModel):

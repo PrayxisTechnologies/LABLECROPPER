@@ -77,6 +77,8 @@ class PageInspectionResult:
         "bottom_half_text",
         "text_blocks",
         "marketplace",
+        "extracted_sku",
+        "extracted_qty",
     )
 
     def __init__(
@@ -96,6 +98,8 @@ class PageInspectionResult:
         bottom_half_text: str = "",
         text_blocks: Optional[List[Tuple[float, float, float, float, str, int, int]]] = None,
         marketplace: str = "Meesho",
+        extracted_sku: Optional[str] = None,
+        extracted_qty: int = 1,
     ):
         self.page_number = page_number
         self.width = width
@@ -112,12 +116,271 @@ class PageInspectionResult:
         self.bottom_half_text = bottom_half_text
         self.text_blocks = text_blocks or []
         self.marketplace = marketplace
+        self.extracted_sku = extracted_sku
+        self.extracted_qty = extracted_qty
 
 
 class PDFPageInspector:
     """High-speed inspector analyzing PDF pages for shipping label and invoice boundaries."""
 
-    def detect_tax_invoice_separator(self, page: fitz.Page, width: float, height: float) -> float:
+    @staticmethod
+    def _group_words_into_lines(
+        words: List[Tuple],
+        y_min: float = 0.0,
+        y_max: float = 99999.0,
+        y_tol: float = 4.0,
+    ) -> List[Tuple[float, List[Tuple]]]:
+        """Group PyMuPDF word tuples into visual reading-order lines [(mid_y, [words...]), ...]."""
+        filtered = [w for w in words if w[1] >= y_min and w[1] <= y_max and (w[4] or "").strip()]
+        if not filtered:
+            return []
+        filtered.sort(key=lambda w: ((w[1] + w[3]) * 0.5, w[0]))
+        lines: List[Tuple[float, List[Tuple]]] = []
+        cur_words: List[Tuple] = []
+        cur_y: Optional[float] = None
+        for w in filtered:
+            mid_y = (w[1] + w[3]) * 0.5
+            if cur_y is None or abs(mid_y - cur_y) <= y_tol:
+                cur_words.append(w)
+                if cur_y is None:
+                    cur_y = mid_y
+            else:
+                cur_words.sort(key=lambda x: x[0])
+                lines.append((cur_y, cur_words))
+                cur_words = [w]
+                cur_y = mid_y
+        if cur_words and cur_y is not None:
+            cur_words.sort(key=lambda x: x[0])
+            lines.append((cur_y, cur_words))
+        return lines
+
+    @staticmethod
+    def _find_line_y_in_words(
+        lines: List[Tuple[float, List[Tuple]]],
+        phrases_lower: Tuple[str, ...],
+        y_min: float,
+        y_max: float,
+    ) -> Optional[float]:
+        """Find bottom y1 of the first line containing any target phrase inside [y_min, y_max]."""
+        for mid_y, line_words in lines:
+            if mid_y < y_min or mid_y > y_max:
+                continue
+            line_text = " ".join(w[4] for w in line_words).lower()
+            for ph in phrases_lower:
+                if ph in line_text:
+                    return max(w[3] for w in line_words)
+        return None
+
+    @staticmethod
+    def _search_phrase_rects_in_lines(
+        lines: List[Tuple[float, List[Tuple]]],
+        phrase: str,
+    ) -> List[fitz.Rect]:
+        """Fast in-memory replacement for page.search_for() using already-extracted word lines."""
+        ph_low = phrase.strip().lower()
+        if not ph_low:
+            return []
+        hits: List[fitz.Rect] = []
+        for _, lw in lines:
+            joined = " ".join(w[4] for w in lw).lower()
+            if ph_low in joined:
+                # Approximate bounding rect covering matching words or whole line segment
+                matched_words = [
+                    w for w in lw if any(tok in w[4].lower() for tok in ph_low.split())
+                ]
+                use_words = matched_words or lw
+                hits.append(
+                    fitz.Rect(
+                        min(w[0] for w in use_words),
+                        min(w[1] for w in use_words),
+                        max(w[2] for w in use_words),
+                        max(w[3] for w in use_words),
+                    )
+                )
+        return hits
+
+    @staticmethod
+    def _text_from_lines_in_rect(
+        lines: List[Tuple[float, List[Tuple]]],
+        clip_rect: fitz.Rect,
+    ) -> str:
+        """Reconstruct reading-order text inside clip_rect from pre-extracted word lines (0 PyMuPDF calls)."""
+        out_lines: List[str] = []
+        x0, y0, x1, y1 = clip_rect.x0 - 2.0, clip_rect.y0 - 2.0, clip_rect.x1 + 2.0, clip_rect.y1 + 2.0
+        for mid_y, lw in lines:
+            if mid_y < y0 or mid_y > y1:
+                continue
+            words_in = [w[4] for w in lw if w[0] >= x0 and w[2] <= x1]
+            if words_in:
+                out_lines.append(" ".join(words_in))
+        return "\n".join(out_lines).strip()
+
+    @staticmethod
+    def _extract_meesho_product_sku_from_words(
+        lines: List[Tuple[float, List[Tuple]]],
+        crop_y1: float,
+    ) -> Tuple[Optional[str], int]:
+        """Extract exact SKU string & Qty from Meesho Product Details table using column geometry."""
+        header_idx: Optional[int] = None
+        sku_x0: Optional[float] = None
+        size_x0: Optional[float] = None
+        qty_x0: Optional[float] = None
+        color_x0: Optional[float] = None
+
+        for idx, (mid_y, l_words) in enumerate(lines):
+            if mid_y > crop_y1:
+                break
+            lows = [w[4].strip().lower().rstrip(":.") for w in l_words]
+            if "sku" in lows and ("size" in lows or "qty" in lows or "order" in lows or "color" in lows):
+                header_idx = idx
+                for w in l_words:
+                    tok = w[4].strip().lower().rstrip(":.")
+                    if tok == "sku" and sku_x0 is None:
+                        sku_x0 = w[0]
+                    elif tok == "size" and size_x0 is None:
+                        size_x0 = w[0]
+                    elif tok == "qty" and qty_x0 is None:
+                        qty_x0 = w[0]
+                    elif tok in ("color", "colour") and color_x0 is None:
+                        color_x0 = w[0]
+                break
+
+        if header_idx is None:
+            return None, 1
+
+        # Determine X boundary separating SKU cell from Size / Qty / Order column
+        if size_x0 is None and qty_x0 is None:
+            for _, adj_words in lines[max(0, header_idx - 1) : min(len(lines), header_idx + 3)]:
+                for w in adj_words:
+                    tok = w[4].strip().lower().rstrip(":.")
+                    if tok == "size" and size_x0 is None:
+                        size_x0 = w[0]
+                    elif tok == "qty" and qty_x0 is None:
+                        qty_x0 = w[0]
+                    elif tok in ("color", "colour") and color_x0 is None:
+                        color_x0 = w[0]
+
+        col_right = size_x0 if size_x0 is not None else (qty_x0 if qty_x0 is not None else 240.0)
+        sku_min_x = max(0.0, (sku_x0 or 15.0) - 8.0)
+        sku_max_x = max(sku_min_x + 40.0, col_right - 4.0)
+
+        sku_parts: List[str] = []
+        detected_qty = 1
+        for mid_y, l_words in lines[header_idx + 1 : header_idx + 10]:
+            if mid_y > crop_y1:
+                break
+            row_text_low = " ".join(w[4] for w in l_words).lower()
+            if "tax invoice" in row_text_low or "original for recipient" in row_text_low or "bill of supply" in row_text_low:
+                break
+
+            row_sku_words = [
+                w[4].strip()
+                for w in l_words
+                if w[0] >= sku_min_x and w[2] <= sku_max_x + 12.0 and w[0] < sku_max_x
+            ]
+            if row_sku_words:
+                sku_parts.extend(row_sku_words)
+
+            if qty_x0 is not None and detected_qty == 1:
+                q_right = (color_x0 - 2.0) if color_x0 is not None else (qty_x0 + 45.0)
+                for w in l_words:
+                    if w[0] >= qty_x0 - 12.0 and w[0] < q_right and w[4].strip().isdigit():
+                        val = int(w[4].strip())
+                        if 1 <= val <= 500:
+                            detected_qty = val
+                            break
+
+        extracted = " ".join(sku_parts).strip()
+        # Reject dummy header text
+        if not extracted or extracted.upper() in ("SKU", "SIZE", "QTY", "COLOR", "ORDER NO", "ORDER NO.", "NA", "FREE SIZE"):
+            return None, detected_qty
+        return extracted, detected_qty
+
+    @staticmethod
+    def _extract_flipkart_product_sku_from_words(
+        lines: List[Tuple[float, List[Tuple]]],
+        max_y: float,
+    ) -> Tuple[Optional[str], int]:
+        """Extract exact SKU string & Qty from Flipkart/Shopsy SKU table using column X geometry."""
+        from app.services.picklist.generator import is_valid_sku_candidate
+
+        header_idx: Optional[int] = None
+        sku_x0: Optional[float] = None
+        desc_x0: Optional[float] = None
+        qty_x0: Optional[float] = None
+
+        for idx, (mid_y, l_words) in enumerate(lines):
+            if mid_y > max_y:
+                break
+            line_low = " ".join(w[4] for w in l_words).lower()
+            if re.search(r"\bsku\s*id\b", line_low) or ("description" in line_low and "qty" in line_low):
+                header_idx = idx
+                for w in l_words:
+                    tok = w[4].strip().lower().rstrip(":.|")
+                    if tok in ("sku", "skuid") and sku_x0 is None:
+                        sku_x0 = w[0]
+                    elif tok == "description" and desc_x0 is None:
+                        desc_x0 = w[0]
+                    elif tok == "qty" and qty_x0 is None:
+                        qty_x0 = w[0]
+                break
+
+        if header_idx is None:
+            return None, 1
+
+        col_left = max(0.0, (sku_x0 - 14.0) if sku_x0 is not None else 0.0)
+        col_right = (desc_x0 - 3.0) if desc_x0 is not None else ((qty_x0 - 20.0) if qty_x0 is not None else 999.0)
+
+        sku_tokens: List[str] = []
+        detected_qty = 1
+        for mid_y, l_words in lines[header_idx + 1 : header_idx + 10]:
+            if mid_y > max_y:
+                break
+            row_text = " ".join(w[4] for w in l_words).strip()
+            row_low = row_text.lower()
+            if any(stop in row_low for stop in ("not for resale", "printed at", "tax invoice", "gstin", "awb no")):
+                break
+            if row_text.startswith("OD") or row_text.startswith("FMP"):
+                break
+
+            row_sku_words = []
+            for w in l_words:
+                tok = w[4].strip()
+                if not tok or tok == "|":
+                    continue
+                if w[0] >= col_left and w[0] < col_right:
+                    # Skip pure serial column value like "1" or "1." before the SKU
+                    if not row_sku_words and not sku_tokens and re.fullmatch(r"\d{1,2}\.?", tok):
+                        continue
+                    row_sku_words.append(tok)
+
+            if row_sku_words:
+                # Stop before serial row 2 if multi-item table appears without a separate boundary
+                if sku_tokens and re.fullmatch(r"\d{1,2}\.?", row_sku_words[0]):
+                    break
+                sku_tokens.extend(row_sku_words)
+
+            if qty_x0 is not None and detected_qty == 1:
+                for w in l_words:
+                    if w[0] >= qty_x0 - 15.0 and w[4].strip().isdigit():
+                        val = int(w[4].strip())
+                        if 1 <= val <= 500:
+                            detected_qty = val
+                            break
+
+        extracted = " ".join(sku_tokens).strip().strip(":,-#/|.")
+        if extracted and is_valid_sku_candidate(extracted):
+            return extracted, detected_qty
+        return None, detected_qty
+
+    def detect_tax_invoice_separator(
+        self,
+        page: fitz.Page,
+        width: float,
+        height: float,
+        drawings: Optional[List[Dict[str, Any]]] = None,
+        lines: Optional[List[Tuple[float, List[Tuple]]]] = None,
+    ) -> float:
         """Dynamically locate the bottom boundary of Meesho shipping label in sub-millisecond time.
 
         Strictly terminates at the bottom black horizontal border line right below
@@ -126,103 +389,122 @@ class PDFPageInspector:
         line are 100% captured, matching the exact e-cropper reference layout.
         Never bleeds into the lower GST tax invoice table (Y >= 440 pt).
         """
-        drawings = page.get_drawings()
+        if drawings is None:
+            drawings = page.get_drawings()
 
-        # Step 1: Primary Search - Look for 'TAX INVOICE' / 'Original For Recipient' inside the shipping label
-        # In Meesho shipping labels, this line sits at Y = 280 to 430 pt.
-        # (The lower tax invoice table's header is located at Y >= 440 pt).
-        for phrase in (
-            "Original For Recipient",
-            "Original for Recipient",
-            "Original for recipient",
-            "TAX INVOICE",
-            "Bill of Supply",
-        ):
-            try:
-                hits = page.search_for(phrase)
-                # Valid shipping label footer hits are strictly in the upper half of A4 (280.0 <= Y <= 435.0)
-                valid_hits = [r for r in hits if 280.0 <= r.y0 <= 435.0]
-                if valid_hits:
-                    # Pick the top-most hit in this range (the shipping label footer)
-                    first_hit = min(valid_hits, key=lambda r: r.y0)
-                    same_line_rects = [r for r in valid_hits if abs(r.y0 - first_hit.y0) <= 12.0]
-                    line_bottom_y = max(r.y1 for r in same_line_rects)
+        # Fast path using pre-extracted word coordinates (avoids multiple search_for C passes)
+        line_bottom_y: Optional[float] = None
+        if lines is not None:
+            line_bottom_y = self._find_line_y_in_words(
+                lines,
+                ("original for recipient", "tax invoice", "bill of supply"),
+                280.0,
+                435.0,
+            )
 
-                    # Look in drawings for the solid horizontal border line right below this text
-                    h_lines_below = []
-                    for d in drawings:
-                        if d.get("dashes"):
-                            continue
-                        dr = d.get("rect")
-                        if dr and dr.height <= 3.5 and dr.width >= 150.0 and line_bottom_y - 2.0 <= dr.y0 <= line_bottom_y + 12.0:
-                            h_lines_below.append(dr.y1)
-                        for item in d.get("items", []):
-                            if item[0] == "l":
-                                p1, p2 = item[1], item[2]
-                                if abs(p1.y - p2.y) <= 2.0 and abs(p1.x - p2.x) >= 150.0 and line_bottom_y - 2.0 <= p1.y <= line_bottom_y + 12.0:
-                                    h_lines_below.append((p1.y + p2.y) / 2.0)
-                            elif item[0] == "re":
-                                r = item[1]
-                                if r.height <= 3.5 and r.width >= 150.0 and line_bottom_y - 2.0 <= r.y0 <= line_bottom_y + 12.0:
-                                    h_lines_below.append(r.y1)
+        if line_bottom_y is None and lines is None:
+            for phrase in ("Original For Recipient", "TAX INVOICE", "Bill of Supply"):
+                try:
+                    hits = page.search_for(phrase)
+                    valid_hits = [r for r in hits if 280.0 <= r.y0 <= 435.0]
+                    if valid_hits:
+                        first_hit = min(valid_hits, key=lambda r: r.y0)
+                        same_line_rects = [r for r in valid_hits if abs(r.y0 - first_hit.y0) <= 12.0]
+                        line_bottom_y = max(r.y1 for r in same_line_rects)
+                        break
+                except Exception:
+                    pass
 
-                    if h_lines_below:
-                        # Add +2.5 pt stroke allowance to ensure bottom black border is 100% visible
-                        return round(min(435.0, max(h_lines_below) + 2.5), 2)
-                    else:
-                        # Fallback +4.5 pt below the text
-                        return round(min(435.0, line_bottom_y + 4.5), 2)
-            except Exception:
-                pass
+        if line_bottom_y is not None:
+            h_lines_below = []
+            for d in drawings:
+                if d.get("dashes"):
+                    continue
+                dr = d.get("rect")
+                if dr and dr.height <= 3.5 and dr.width >= 150.0 and line_bottom_y - 2.0 <= dr.y0 <= line_bottom_y + 12.0:
+                    h_lines_below.append(dr.y1)
+                for item in d.get("items", []):
+                    if item[0] == "l":
+                        p1, p2 = item[1], item[2]
+                        if abs(p1.y - p2.y) <= 2.0 and abs(p1.x - p2.x) >= 150.0 and line_bottom_y - 2.0 <= p1.y <= line_bottom_y + 12.0:
+                            h_lines_below.append((p1.y + p2.y) / 2.0)
+                    elif item[0] == "re":
+                        r = item[1]
+                        if r.height <= 3.5 and r.width >= 150.0 and line_bottom_y - 2.0 <= r.y0 <= line_bottom_y + 12.0:
+                            h_lines_below.append(r.y1)
+
+            if h_lines_below:
+                return round(min(435.0, max(h_lines_below) + 2.5), 2)
+            return round(min(435.0, line_bottom_y + 4.5), 2)
 
         # Step 2: Secondary Search - Look for 'Product Details' / 'Order No' table
-        for phrase in ("Product Details", "Order No.", "Order No", "Free Size", "One Size", "Color"):
-            try:
-                hits = page.search_for(phrase)
-                valid_hits = [r for r in hits if 260.0 <= r.y0 <= 410.0]
-                if valid_hits:
-                    first_hit = min(valid_hits, key=lambda r: r.y0)
-                    # Check drawings for solid horizontal lines below this table header
-                    table_bot_lines = []
-                    for d in drawings:
-                        if d.get("dashes"):
-                            continue
-                        dr = d.get("rect")
-                        if dr and dr.height <= 3.5 and dr.width >= 150.0 and first_hit.y0 + 30.0 <= dr.y0 <= 435.0:
-                            table_bot_lines.append(dr.y1)
-                        for item in d.get("items", []):
-                            if item[0] == "l":
-                                p1, p2 = item[1], item[2]
-                                if abs(p1.y - p2.y) <= 2.0 and abs(p1.x - p2.x) >= 150.0 and first_hit.y0 + 30.0 <= p1.y <= 435.0:
-                                    table_bot_lines.append((p1.y + p2.y) / 2.0)
-                            elif item[0] == "re":
-                                r = item[1]
-                                if r.height <= 3.5 and r.width >= 150.0 and first_hit.y0 + 30.0 <= r.y0 <= 435.0:
-                                    table_bot_lines.append(r.y1)
+        pd_y: Optional[float] = None
+        if lines is not None:
+            pd_y = self._find_line_y_in_words(
+                lines,
+                ("product details", "order no", "free size", "one size", "color"),
+                260.0,
+                410.0,
+            )
+        else:
+            for phrase in ("Product Details", "Order No.", "Order No", "Free Size", "One Size", "Color"):
+                try:
+                    hits = page.search_for(phrase)
+                    valid_hits = [r for r in hits if 260.0 <= r.y0 <= 410.0]
+                    if valid_hits:
+                        pd_y = min(valid_hits, key=lambda r: r.y0).y1
+                        break
+                except Exception:
+                    pass
 
-                    if table_bot_lines:
-                        # Pick bottom-most solid line of the Product Details table
-                        return round(min(435.0, max(table_bot_lines) + 2.5), 2)
+        if pd_y is not None:
+            table_bot_lines = []
+            for d in drawings:
+                if d.get("dashes"):
+                    continue
+                dr = d.get("rect")
+                if dr and dr.height <= 3.5 and dr.width >= 150.0 and pd_y + 20.0 <= dr.y0 <= 435.0:
+                    table_bot_lines.append(dr.y1)
+                for item in d.get("items", []):
+                    if item[0] == "l":
+                        p1, p2 = item[1], item[2]
+                        if abs(p1.y - p2.y) <= 2.0 and abs(p1.x - p2.x) >= 150.0 and pd_y + 20.0 <= p1.y <= 435.0:
+                            table_bot_lines.append((p1.y + p2.y) / 2.0)
+                    elif item[0] == "re":
+                        r = item[1]
+                        if r.height <= 3.5 and r.width >= 150.0 and pd_y + 20.0 <= r.y0 <= 435.0:
+                            table_bot_lines.append(r.y1)
 
-                    return round(min(435.0, first_hit.y1 + 68.0), 2)
-            except Exception:
-                pass
+            if table_bot_lines:
+                return round(min(435.0, max(table_bot_lines) + 2.5), 2)
+            return round(min(435.0, pd_y + 68.0), 2)
 
         # Step 3: Default fallback
         return MEESHO_DEFAULT_CROP_Y1
 
-    def detect_meesho_label_rect(self, page: fitz.Page, width: float, height: float) -> fitz.Rect:
+    def detect_meesho_label_rect(
+        self,
+        page: fitz.Page,
+        width: float,
+        height: float,
+        drawings: Optional[List[Dict[str, Any]]] = None,
+        lines: Optional[List[Tuple[float, List[Tuple]]]] = None,
+    ) -> fitz.Rect:
         """Dynamically detect the exact 4-sided bounding rectangle of Meesho shipping label.
 
         Guarantees the top horizontal outer black border line is 100% captured,
         along with the left, right, and bottom borders including the full Product Details table
         and the TAX INVOICE footer line.
         """
-        # Step 1: Detect bottom boundary (where Tax Invoice begins)
-        crop_y1 = self.detect_tax_invoice_separator(page, width, height)
+        if drawings is None:
+            drawings = page.get_drawings()
+
+        # Step 1: Detect bottom boundary (where Tax Invoice begins) reusing drawings & lines
+        crop_y1 = self.detect_tax_invoice_separator(
+            page, width, height, drawings=drawings, lines=lines
+        )
 
         # Step 2: Detect top horizontal border line and side borders from vector drawings
-        drawings = page.get_drawings()
         top_lines = []
         left_lines = []
         right_lines = []
@@ -273,6 +555,17 @@ class PDFPageInspector:
         # Step 3: Compute top y0 with safe 4.5 pt breathing room above the line
         if top_lines:
             box_y0 = max(0.0, min(top_lines) - 4.5)
+        elif lines is not None:
+            valid_top_y = [
+                min(w[1] for w in lw)
+                for mid_y, lw in lines
+                if mid_y < 45.0
+                and any(
+                    kw in " ".join(w[4] for w in lw).lower()
+                    for kw in ("customer address", "deliver to", "prepaid", "do not collect", "payable amount", "cash on delivery", "pickup")
+                )
+            ]
+            box_y0 = max(0.0, min(valid_top_y) - 15.0) if valid_top_y else MEESHO_CROP_Y0
         else:
             # Fallback based on text search
             hits = []
@@ -324,7 +617,14 @@ class PDFPageInspector:
 
         return False
 
-    def detect_flipkart_label_rect(self, page: fitz.Page, width: float, height: float) -> fitz.Rect:
+    def detect_flipkart_label_rect(
+        self,
+        page: fitz.Page,
+        width: float,
+        height: float,
+        drawings: Optional[List[Dict[str, Any]]] = None,
+        lines: Optional[List[Tuple[float, List[Tuple]]]] = None,
+    ) -> fitz.Rect:
         """Detect exact bounding rectangle of Flipkart/Shopsy shipping label box.
 
         Flipkart shipping labels are portrait boxes centered horizontally on the upper
@@ -334,12 +634,22 @@ class PDFPageInspector:
         The crop strictly includes the full outer solid black rectangle border on all 4 sides,
         including the bottom border enclosing 'Not for resale', and strictly excludes the dashed line and tax invoice.
         """
-        drawings = page.get_drawings()
+        # Handle pre-cropped thermal Flipkart labels cleanly without A4 coordinates
+        if width <= 380.0 and height <= 600.0:
+            return fitz.Rect(0.0, 0.0, width, height)
+
+        if drawings is None:
+            drawings = page.get_drawings()
+
+        def _search(kw: str) -> List[fitz.Rect]:
+            if lines is not None:
+                return self._search_phrase_rects_in_lines(lines, kw)
+            return page.search_for(kw)
 
         # Step 1: Detect horizontal dashed line & Tax Invoice ceiling
         inv_ceiling_candidates = []
-        for kw in ["Invoice No", "Tax Invoice", "NUBBPJ", "GSTIN", "PAN:", "Sold By"]:
-            for h in page.search_for(kw):
+        for kw in ("Invoice No", "Tax Invoice", "NUBBPJ", "GSTIN", "PAN:", "Sold By"):
+            for h in _search(kw):
                 if height * 0.35 <= h.y0 <= height * 0.65:
                     inv_ceiling_candidates.append(h.y0)
 
@@ -357,11 +667,10 @@ class PDFPageInspector:
         ceiling_y = min(inv_ceiling_candidates) if inv_ceiling_candidates else (height * 0.52)
 
         # Step 2: Text anchors for reliable label bounding
-        # In all Flipkart shipping labels, the final bottom element is ALWAYS "Not for resale. Printed at..."
         bottom_text_hits = (
-            page.search_for("Not for resale")
-            or page.search_for("Printed at")
-            or page.search_for("resale")
+            _search("Not for resale")
+            or _search("Printed at")
+            or _search("resale")
         )
         nfr_y1 = None
         if bottom_text_hits:
@@ -370,9 +679,8 @@ class PDFPageInspector:
                 nfr_y1 = max(valid_bot)
 
         top_candidates = []
-        for kw in ["E-Kart Logistics", "EKART", "SURFACE", "STD", "Ordered through"]:
-            hits = page.search_for(kw)
-            for h in hits:
+        for kw in ("E-Kart Logistics", "EKART", "SURFACE", "STD", "Ordered through"):
+            for h in _search(kw):
                 if h.y0 < height * 0.20 and 160.0 <= h.x0 <= 430.0:
                     top_candidates.append(h.y0)
         top_text_y = min(top_candidates) if top_candidates else 28.0
@@ -477,22 +785,42 @@ class PDFPageInspector:
             return True
         return False
 
-    def detect_snapdeal_label_rect(self, page: fitz.Page, width: float, height: float) -> fitz.Rect:
-        """Detect exact bounding rectangle of Snapdeal shipping label box.
+    def is_amazon_label(self, header_text: str, full_text: str = "") -> bool:
+        """Detect if page text corresponds to an Amazon India shipping label."""
+        combined = f"{header_text} {full_text}".lower()
+        if not combined.strip():
+            return False
+        if "meesho" in combined or "flipkart" in combined or "snapdeal" in combined:
+            return False
+        if re.search(r"\b(amazon\.in|amazon\s+shipping|amazon\s+transportation|easy\s*ship|ats\s*pl|tba\d{10,16})\b", combined, re.I):
+            return True
+        return False
 
-        The shipping label is situated on the left portion of the page, completely enclosed
-        by an outer black rectangular border containing:
-        - Top: DELHIVERY barcode, black PREPAID bar, TOTAL ITEMS 1 / BLR/RDD
-        - Middle: DELIVERY ADDRESS, PRODUCT NAME, QUANTITY 1, AMOUNT ALREADY PAID
-        - Bottom: SELLER ADDRESS, SELLER GSTIN, Snapdeal Reference No barcode, help & lucky draw notice.
+    def is_myntra_label(self, header_text: str, full_text: str = "") -> bool:
+        """Detect if page text corresponds to a Myntra shipping label."""
+        combined = f"{header_text} {full_text}".lower()
+        if not combined.strip():
+            return False
+        if "meesho" in combined or "flipkart" in combined or "snapdeal" in combined:
+            return False
+        if re.search(r"\b(myntra\.com|myntra\s+jabong|myntra\s+logistics|ordered\s+on\s+myntra|myntra)\b", combined, re.I):
+            return True
+        return False
 
-        The Tax Invoice table is situated to the right (starting with 'TAX INVOICE (ORIGINAL FOR RECIPIENT)').
-        The vertical dashed line and vertical cut text ('--- cut here ---') situated to the right of the solid
-        outer black border are strictly excluded from the crop box.
-        """
+    def detect_snapdeal_label_rect(
+        self,
+        page: fitz.Page,
+        width: float,
+        height: float,
+        drawings: Optional[List[Dict[str, Any]]] = None,
+        lines: Optional[List[Tuple[float, List[Tuple]]]] = None,
+    ) -> fitz.Rect:
+        """Detect exact bounding rectangle of Snapdeal shipping label box."""
+        if drawings is None:
+            drawings = page.get_drawings()
+
         # Case 1: Pre-cropped or thermal sized page (width <= 360 pt, height <= 600 pt)
         if width <= 360.0 and height <= 600.0:
-            drawings = page.get_drawings()
             for d in drawings:
                 dr = d.get("rect")
                 if dr and dr.width >= width * 0.75 and dr.height >= height * 0.75:
@@ -504,26 +832,31 @@ class PDFPageInspector:
                     )
             return fitz.Rect(0, 0, width, height)
 
+        def _search(kw: str) -> List[fitz.Rect]:
+            if lines is not None:
+                return self._search_phrase_rects_in_lines(lines, kw)
+            return page.search_for(kw)
+
         # Case 2: Multi-section / A4 page
         # Step 1. Locate primary text anchor of the shipping label
-        deliv_hits = page.search_for("DELIVERY ADDRESS") or page.search_for("DELIVERYADDRESS")
+        deliv_hits = _search("DELIVERY ADDRESS") or _search("DELIVERYADDRESS")
         if not deliv_hits:
-            deliv_hits = page.search_for("AMOUNT ALREADY PAID") or page.search_for("DELHIVERY") or page.search_for("SELLER ADDRESS")
+            deliv_hits = _search("AMOUNT ALREADY PAID") or _search("DELHIVERY") or _search("SELLER ADDRESS")
         deliv_hit = deliv_hits[0] if deliv_hits else fitz.Rect(18.0, 100.0, 150.0, 120.0)
         deliv_y0 = deliv_hit.y0
 
         # Step 2. Locate where the Tax Invoice table starts on the right
-        tax_invoice_kws = [
+        tax_invoice_kws = (
             "TAX INVOICE",
             "INVOICE NUMBER",
             "BUYER",
             "ORIGINAL FOR RECIPIENT",
             "ITEM DESCRIPTION",
             "TAXABLE VALUE",
-        ]
+        )
         inv_hits = []
         for kw in tax_invoice_kws:
-            for h in page.search_for(kw):
+            for h in _search(kw):
                 if h.x0 > deliv_hit.x0 + 80.0:
                     inv_hits.append(h)
 
@@ -533,37 +866,35 @@ class PDFPageInspector:
             invoice_start_x = width * 0.55
 
         # Step 3. Locate text bounds strictly INSIDE the shipping label
-        # Top text: DELHIVERY, PREPAID, TOTAL ITEMS
         top_text_hits = (
-            page.search_for("DELHIVERY")
-            or page.search_for("PREPAID")
-            or page.search_for("TOTAL ITEMS")
+            _search("DELHIVERY")
+            or _search("SHADOWFAX")
+            or _search("XPRESSBEES")
+            or _search("PREPAID")
+            or _search("TOTAL ITEMS")
         )
         valid_top = [h for h in top_text_hits if h.x0 < invoice_start_x - 15.0 and h.y0 < deliv_y0]
         top_text_y0 = min(h.y0 for h in valid_top) if valid_top else max(10.0, deliv_y0 - 90.0)
 
-        # Bottom text: assistance, Snapdeal App, lucky draws, SELLER GSTIN
         bot_text_hits = (
-            page.search_for("assistance")
-            or page.search_for("Snapdeal App")
-            or page.search_for("My Orders")
-            or page.search_for("lucky draws")
-            or page.search_for("Prize Scheme")
-            or page.search_for("SELLER GSTIN")
+            _search("assistance")
+            or _search("Snapdeal App")
+            or _search("My Orders")
+            or _search("lucky draws")
+            or _search("Prize Scheme")
+            or _search("SELLER GSTIN")
         )
         valid_bot = [h for h in bot_text_hits if h.x0 < invoice_start_x - 15.0 and h.y1 > deliv_y0]
         bot_text_y1 = max(h.y1 for h in valid_bot) if valid_bot else (deliv_y0 + 325.0)
 
-        # Right-side text strictly inside the label cells (TOTAL ITEMS, QUANTITY, assistance, draws, BLR/RDD)
         internal_right_hits = []
-        for kw in ["TOTAL ITEMS", "QUANTITY", "BLR/RDD", "assistance", "draws", "AMOUNT ALREADY PAID", "PKD:"]:
-            for h in page.search_for(kw):
+        for kw in ("TOTAL ITEMS", "QUANTITY", "BLR/RDD", "assistance", "draws", "AMOUNT ALREADY PAID", "CASH TO BE COLLECTED", "PKD:"):
+            for h in _search(kw):
                 if h.x0 < invoice_start_x - 15.0 and h.x1 < invoice_start_x - 5.0:
                     internal_right_hits.append(h)
         known_right_x1 = max(h.x1 for h in internal_right_hits) if internal_right_hits else (deliv_hit.x1 + 90.0)
 
         # Step 4. Detect dashed fold/cut line so we strictly stay to the left of it
-        drawings = page.get_drawings()
         dashed_x_candidates = []
         for d in drawings:
             is_dashed = bool(d.get("dashes"))
@@ -729,6 +1060,129 @@ class PDFPageInspector:
 
         return fitz.Rect(crop_x0, crop_y0, crop_x1, crop_y1)
 
+    def extract_snapdeal_product_details(
+        self, page: fitz.Page, clip_rect: fitz.Rect
+    ) -> Tuple[Optional[str], int]:
+        """Geometrically extract the Snapdeal Seller SKU (line 2 under PRODUCT NAME) and quantity.
+
+        Strictly isolates the PRODUCT NAME table cell above CASH TO BE COLLECTED / AMOUNT ALREADY PAID
+        and strictly left of the QUANTITY column, preventing COD amounts (e.g. 229.0) or PDF stream
+        reordering from corrupting SKU extraction.
+        """
+        from app.services.picklist.generator import select_snapdeal_sku_from_lines
+
+        search_clip = fitz.Rect(
+            max(0.0, clip_rect.x0 - 5.0),
+            max(0.0, clip_rect.y0 - 5.0),
+            min(page.rect.width, clip_rect.x1 + 5.0),
+            min(page.rect.height, clip_rect.y1 + 5.0),
+        )
+
+        pn_hits = page.search_for("PRODUCT NAME", clip=search_clip) or page.search_for("PRODUCTNAME", clip=search_clip)
+        if not pn_hits:
+            return None, 1
+
+        pn_rect = min(pn_hits, key=lambda r: r.y0)
+
+        # Find bottom boundary of the PRODUCT NAME row (strictly above COD/Prepaid banner & Seller section)
+        bot_hits = []
+        for marker in (
+            "CASH TO BE COLLECTED",
+            "AMOUNT ALREADY PAID",
+            "COLLECT CASH",
+            "CASH TO COLLECT",
+            "AMOUNT TO BE COLLECTED",
+            "SELLER ADDRESS",
+            "Snapdeal Reference",
+            "SELLER GSTIN",
+            "Need Help",
+        ):
+            for h in page.search_for(marker, clip=search_clip):
+                if h.y0 > pn_rect.y1 + 1.0:
+                    bot_hits.append(h)
+
+        if bot_hits:
+            bot_y = min(h.y0 for h in bot_hits) - 1.5
+        else:
+            bot_y = min(search_clip.y1, pn_rect.y1 + 85.0)
+
+        if bot_y <= pn_rect.y1 + 4.0:
+            bot_y = min(search_clip.y1, pn_rect.y1 + 85.0)
+
+        # Find QUANTITY header to isolate the left PRODUCT NAME column from the right QUANTITY column
+        qty_hits = [
+            q
+            for q in (page.search_for("QUANTITY", clip=search_clip) or page.search_for("QTY", clip=search_clip))
+            if abs(q.y0 - pn_rect.y0) <= 20.0 and q.x0 > pn_rect.x1 - 5.0
+        ]
+
+        col_split_x = search_clip.x1
+        if qty_hits:
+            qty_rect = min(qty_hits, key=lambda r: r.x0)
+            col_split_x = qty_rect.x0 - 4.0
+
+            # Refine split using vertical table divider line between PRODUCT NAME and QUANTITY if drawn
+            for d in page.get_drawings():
+                if d.get("dashes"):
+                    continue
+                for item in d.get("items", []):
+                    if item[0] == "l":
+                        p1, p2 = item[1], item[2]
+                        if abs(p1.x - p2.x) <= 2.0 and pn_rect.x1 - 5.0 <= p1.x <= qty_rect.x0 + 2.0:
+                            vy0, vy1 = min(p1.y, p2.y), max(p1.y, p2.y)
+                            if vy0 <= pn_rect.y1 + 5.0 and vy1 >= pn_rect.y1 + 10.0:
+                                col_split_x = ((p1.x + p2.x) / 2.0) - 1.0
+                                break
+
+        prod_cell_rect = fitz.Rect(search_clip.x0, pn_rect.y1 + 0.5, col_split_x, bot_y)
+        words = page.get_text("words", clip=prod_cell_rect) or []
+
+        # Keep words whose visual center lies strictly inside the PRODUCT NAME cell
+        cell_words = [
+            w
+            for w in words
+            if (w[0] + w[2]) / 2.0 < col_split_x and pn_rect.y1 < (w[1] + w[3]) / 2.0 < bot_y
+        ]
+        cell_words.sort(key=lambda w: ((w[1] + w[3]) / 2.0, w[0]))
+
+        visual_lines: List[str] = []
+        current_line_words: List[Tuple] = []
+        current_mid_y: Optional[float] = None
+
+        for w in cell_words:
+            mid_y = (w[1] + w[3]) / 2.0
+            if current_mid_y is None or abs(mid_y - current_mid_y) <= 4.5:
+                current_line_words.append(w)
+                if current_mid_y is None:
+                    current_mid_y = mid_y
+            else:
+                current_line_words.sort(key=lambda x: x[0])
+                line_str = " ".join(x[4] for x in current_line_words).strip()
+                if line_str:
+                    visual_lines.append(line_str)
+                current_line_words = [w]
+                current_mid_y = mid_y
+
+        if current_line_words:
+            current_line_words.sort(key=lambda x: x[0])
+            line_str = " ".join(x[4] for x in current_line_words).strip()
+            if line_str:
+                visual_lines.append(line_str)
+
+        detected_qty = 1
+        if qty_hits and col_split_x < search_clip.x1 - 5.0:
+            qty_cell_rect = fitz.Rect(col_split_x, pn_rect.y1 + 0.5, search_clip.x1, bot_y)
+            qty_text = page.get_text("text", clip=qty_cell_rect, sort=True)
+            for tok in qty_text.split():
+                if tok.isdigit():
+                    val = int(tok)
+                    if 1 <= val <= 99:
+                        detected_qty = val
+                        break
+
+        chosen_sku = select_snapdeal_sku_from_lines(visual_lines)
+        return chosen_sku, detected_qty
+
     def inspect_page(self, page: fitz.Page, page_index: int) -> PageInspectionResult:
         """Inspect geometry and text distribution on a PDF page in sub-millisecond time."""
         rect = page.rect
@@ -740,19 +1194,49 @@ class PDFPageInspector:
             abs(width - THERMAL_WIDTH_PT) <= DIMENSION_TOLERANCE_PT
             and abs(height - THERMAL_HEIGHT_PT) <= DIMENSION_TOLERANCE_PT
         )
+        is_meesho_a4 = (
+            abs(width - 595.0) <= 25.0
+            and abs(height - 842.0) <= 25.0
+        )
 
-        full_page_text = page.get_text("text").strip()
-        top_header_clip = fitz.Rect(0, 0, width, min(height, 180.0))
-        top_header_text = page.get_text("text", clip=top_header_clip).strip()
+        # Single fast C-level word pass covers header detection, separator coordinates, reading-order text, AND Meesho geometric SKU extraction
+        all_words = page.get_text("words")
+        if not all_words:
+            # Optional OCR fallback ONLY when normal PDF text extraction yields zero words (scanned raster label)
+            try:
+                from app.core.config import get_settings
+                if get_settings().ENABLE_OCR_FALLBACK:
+                    import io
+                    import pytesseract
+                    from PIL import Image
+                    pix = page.get_pixmap(dpi=150)
+                    img = Image.open(io.BytesIO(pix.tobytes("png")))
+                    ocr_text = pytesseract.image_to_string(img) or ""
+                    if ocr_text.strip():
+                        all_words = [
+                            (0.0, float(i * 12), width, float(i * 12 + 10), tok, i, 0, j)
+                            for i, ln in enumerate(ocr_text.splitlines())
+                            for j, tok in enumerate(ln.split())
+                        ]
+            except Exception:
+                pass
+
+        visual_lines = self._group_words_into_lines(all_words)
+        full_page_text = "\n".join(" ".join(w[4] for w in lw) for _, lw in visual_lines).strip()
+        top_header_text = "\n".join(" ".join(w[4] for w in lw) for mid_y, lw in visual_lines if mid_y <= 185.0).strip()
 
         # Step 0a: Check if page is Flipkart / Shopsy Shipping Label
         if self.is_flipkart_label(top_header_text, full_page_text):
-            fk_rect = self.detect_flipkart_label_rect(page, width, height)
-            label_text = page.get_text("text", clip=fk_rect).strip()
+            fk_rect = self.detect_flipkart_label_rect(page, width, height, lines=visual_lines)
+            label_text = self._text_from_lines_in_rect(visual_lines, fk_rect)
             if not label_text or len(label_text) < 30:
-                label_text = page.get_text("text", clip=fitz.Rect(0, 0, width, height * 0.52)).strip()
+                label_text = self._text_from_lines_in_rect(visual_lines, fitz.Rect(0, 0, width, height * 0.52)) or full_page_text
+            fk_sku, fk_qty = self._extract_flipkart_product_sku_from_words(
+                visual_lines,
+                max_y=min(height * 0.56, fk_rect.y1 + 35.0),
+            )
             inv_rect = fitz.Rect(0, fk_rect.y1, width, height)
-            inv_text = page.get_text("text", clip=inv_rect).strip()
+            inv_text = self._text_from_lines_in_rect(visual_lines, inv_rect)
             return PageInspectionResult(
                 page_number=page_index + 1,
                 width=width,
@@ -768,14 +1252,17 @@ class PDFPageInspector:
                 bottom_half_text=inv_text,
                 text_blocks=[],
                 marketplace="Flipkart",
+                extracted_sku=fk_sku,
+                extracted_qty=fk_qty,
             )
 
         # Step 0b: Check if page is Snapdeal Shipping Label & Packslip
         if self.is_snapdeal_label(top_header_text, full_page_text):
-            sd_rect = self.detect_snapdeal_label_rect(page, width, height)
-            label_text = page.get_text("text", clip=sd_rect).strip()
+            sd_rect = self.detect_snapdeal_label_rect(page, width, height, lines=visual_lines)
+            label_text = self._text_from_lines_in_rect(visual_lines, sd_rect)
             if not label_text or len(label_text) < 30:
                 label_text = full_page_text
+            sd_sku, sd_qty = self.extract_snapdeal_product_details(page, sd_rect)
             # If label sits on the left column (X < width * 0.75), Tax Invoice is on the right column
             if sd_rect.x1 < width * 0.75:
                 inv_rect = fitz.Rect(sd_rect.x1, 0, width, height)
@@ -784,7 +1271,7 @@ class PDFPageInspector:
             else:
                 inv_rect = None
 
-            inv_text = page.get_text("text", clip=inv_rect).strip() if inv_rect else ""
+            inv_text = self._text_from_lines_in_rect(visual_lines, inv_rect) if inv_rect else ""
             return PageInspectionResult(
                 page_number=page_index + 1,
                 width=width,
@@ -800,12 +1287,46 @@ class PDFPageInspector:
                 bottom_half_text=inv_text,
                 text_blocks=[],
                 marketplace="Snapdeal",
+                extracted_sku=sd_sku,
+                extracted_qty=sd_qty,
             )
 
-        is_meesho_a4 = (
-            abs(width - 595.0) <= 25.0
-            and abs(height - 842.0) <= 25.0
-        )
+        # Step 0c: Check Amazon / Myntra labels (Upcoming platforms - tagged for mismatch validation)
+        if self.is_amazon_label(top_header_text, full_page_text):
+            return PageInspectionResult(
+                page_number=page_index + 1,
+                width=width,
+                height=height,
+                rotation=rotation,
+                layout_type="full_label",
+                label_rect=fitz.Rect(0, 0, width, height),
+                invoice_rect=None,
+                is_safe_to_crop=True,
+                is_flagged_for_review=False,
+                full_text=full_page_text,
+                top_half_text=top_header_text,
+                bottom_half_text="",
+                text_blocks=[],
+                marketplace="Amazon",
+            )
+
+        if self.is_myntra_label(top_header_text, full_page_text):
+            return PageInspectionResult(
+                page_number=page_index + 1,
+                width=width,
+                height=height,
+                rotation=rotation,
+                layout_type="full_label",
+                label_rect=fitz.Rect(0, 0, width, height),
+                invoice_rect=None,
+                is_safe_to_crop=True,
+                is_flagged_for_review=False,
+                full_text=full_page_text,
+                top_half_text=top_header_text,
+                bottom_half_text="",
+                text_blocks=[],
+                marketplace="Myntra",
+            )
 
         has_top_customer_box = bool(
             re.search(r"\b(customer\s*address|deliver\s*to\s*:)\b", top_header_text, re.I)
@@ -816,8 +1337,6 @@ class PDFPageInspector:
         # -------------------------------------------------------------------------
         if is_meesho_a4:
             # Step 1: Detect Standalone Tax Invoice pages FIRST.
-            # In GST invoices, TAX INVOICE header sits at the very top (Y < 180 pt)
-            # and there is NO "Customer Address" delivery box at the top.
             is_top_invoice = bool(RE_TAX_INVOICE_HEADER.search(top_header_text))
 
             if is_top_invoice and not has_top_customer_box:
@@ -838,13 +1357,17 @@ class PDFPageInspector:
                     marketplace="Meesho",
                 )
 
-            # Step 2: Dynamically detect complete 4-sided bounding rectangle with outer border
-            crop_box = self.detect_meesho_label_rect(page, width, height)
+            # Step 2: Dynamically detect complete 4-sided bounding rectangle (single get_drawings + zero extra text calls)
+            crop_box = self.detect_meesho_label_rect(page, width, height, lines=visual_lines)
             crop_y1 = crop_box.y1
 
-            # Step 3: Extract text up to crop_y1 + 10.0 pt (shipping label area)
-            top_clip = fitz.Rect(0, 0, width, crop_y1 + 10.0)
-            top_text = page.get_text("text", clip=top_clip).strip()
+            # Step 3: Build reading-order shipping label text & geometric SKU directly from already-extracted words
+            top_text = "\n".join(
+                " ".join(w[4] for w in lw)
+                for mid_y, lw in visual_lines
+                if mid_y <= crop_y1 + 10.0
+            ).strip()
+            geom_sku, geom_qty = self._extract_meesho_product_sku_from_words(visual_lines, crop_y1 + 10.0)
 
             return PageInspectionResult(
                 page_number=page_index + 1,
@@ -861,6 +1384,8 @@ class PDFPageInspector:
                 bottom_half_text="",
                 text_blocks=[],
                 marketplace="Meesho",
+                extracted_sku=geom_sku,
+                extracted_qty=geom_qty,
             )
 
 
@@ -868,8 +1393,11 @@ class PDFPageInspector:
         # ULTRA-FAST PATH 2: Native 4x6 Thermal Roll Page
         # -------------------------------------------------------------------------
         if is_thermal_size:
-            thermal_text = page.get_text("text").strip()
+            thermal_text = full_page_text
             mp = "Flipkart" if self.is_flipkart_label("", thermal_text) else ("Snapdeal" if self.is_snapdeal_label("", thermal_text) else "Meesho")
+            geom_sku, geom_qty = (None, 1)
+            if mp == "Meesho":
+                geom_sku, geom_qty = self._extract_meesho_product_sku_from_words(visual_lines, height + 5.0)
             return PageInspectionResult(
                 page_number=page_index + 1,
                 width=width,
@@ -885,6 +1413,8 @@ class PDFPageInspector:
                 bottom_half_text="",
                 text_blocks=[],
                 marketplace=mp,
+                extracted_sku=geom_sku,
+                extracted_qty=geom_qty,
             )
 
         # -------------------------------------------------------------------------

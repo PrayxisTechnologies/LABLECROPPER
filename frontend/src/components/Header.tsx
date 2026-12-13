@@ -7,6 +7,7 @@ import { useAuth } from "@/lib/auth-context";
 import { useTheme } from "@/lib/theme-context";
 import { QuickLabelSearchModal } from "@/components/QuickLabelSearchModal";
 import { ExtensionDownloadModal } from "@/components/ExtensionDownloadModal";
+import { LowStockBanner } from "@/components/LowStockBanner";
 
 interface HeaderProps {
   backendOnline?: boolean | null;
@@ -28,13 +29,13 @@ export const Header: React.FC<HeaderProps> = () => {
   }, []);
 
   // Clean navigation links with SEO-friendly targets
-  const navLinks = [
+  const navLinks: Array<{ label: string; href: string; upcoming?: boolean }> = [
     { label: "Home", href: "/" },
     { label: "Meesho", href: "/meesho-label-cropper" },
     { label: "Flipkart", href: "/flipkart-label-cropper" },
     { label: "Snapdeal", href: "/snapdeal-label-cropper" },
-    { label: "Amazon", href: "/amazon" },
-    { label: "Myntra", href: "/myntra" },
+    { label: "Amazon", href: "/amazon", upcoming: true },
+    { label: "Myntra", href: "/myntra", upcoming: true },
     { label: "SKU Rules", href: "/dashboard/skus" },
     { label: "Blogs & Guides", href: "/blogs" },
   ];
@@ -47,6 +48,7 @@ export const Header: React.FC<HeaderProps> = () => {
   };
 
   return (
+    <>
     <header className="sticky top-0 z-50 w-full transition-colors duration-200 border-b dark:border-navy-700/60 border-slate-200/80 bg-white/90 dark:bg-[#07111F]/90 backdrop-blur-md">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
         
@@ -93,13 +95,18 @@ export const Header: React.FC<HeaderProps> = () => {
               <Link
                 key={link.href}
                 href={link.href}
-                className={`text-xs xl:text-[13px] font-semibold transition-all duration-150 px-2.5 xl:px-3 py-1.5 rounded-xl ${
+                className={`text-xs xl:text-[13px] font-semibold transition-all duration-150 px-2.5 xl:px-3 py-1.5 rounded-xl flex items-center space-x-1 ${
                   active
                     ? "bg-cyan-500/15 text-cyan-600 dark:text-cyan-neon font-bold border border-cyan-400/30 shadow-[0_0_10px_rgba(0,209,255,0.15)]"
                     : "text-slate-600 dark:text-slate-300 hover:text-cyan-600 dark:hover:text-cyan-neon hover:bg-slate-100/80 dark:hover:bg-navy-800/60"
                 }`}
               >
-                {link.label}
+                <span>{link.label}</span>
+                {link.upcoming && (
+                  <span className="text-[9px] font-bold uppercase px-1.5 py-0.2 rounded bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300 border border-amber-300/60 dark:border-amber-500/30 leading-tight">
+                    Soon
+                  </span>
+                )}
               </Link>
             );
           })}
@@ -165,6 +172,14 @@ export const Header: React.FC<HeaderProps> = () => {
                     My SKUs Database
                   </Link>
                   <Link
+                    href="/dashboard/stock"
+                    onClick={() => setUserDropdownOpen(false)}
+                    className="block px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-navy-750 flex items-center justify-between"
+                  >
+                    <span>Stock Management</span>
+                    <span className="text-[10px] text-emerald-500 font-bold">Auto</span>
+                  </Link>
+                  <Link
                     href="/dashboard/master-sheet"
                     onClick={() => setUserDropdownOpen(false)}
                     className="block px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-navy-750 flex items-center justify-between"
@@ -178,6 +193,13 @@ export const Header: React.FC<HeaderProps> = () => {
                     className="block px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-navy-750"
                   >
                     Processing History
+                  </Link>
+                  <Link
+                    href="/dashboard/settings"
+                    onClick={() => setUserDropdownOpen(false)}
+                    className="block px-3 py-1.5 text-xs text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-navy-750"
+                  >
+                    Settings &amp; Alerts
                   </Link>
                   <div className="border-t border-slate-100 dark:border-navy-700/60 my-1" />
                   <button
@@ -312,6 +334,11 @@ export const Header: React.FC<HeaderProps> = () => {
                 }`}
               >
                 <span>{link.label}</span>
+                {link.upcoming && (
+                  <span className="text-[10px] font-bold uppercase px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-500/20 text-amber-700 dark:text-amber-300">
+                    Upcoming
+                  </span>
+                )}
               </Link>
             );
           })}
@@ -357,5 +384,7 @@ export const Header: React.FC<HeaderProps> = () => {
         onClose={() => setExtensionModalOpen(false)}
       />
     </header>
+    <LowStockBanner />
+    </>
   );
 };

@@ -7,7 +7,7 @@ from app.api.v1.router import api_v1_router
 from app.core.config import get_settings
 from app.core.errors import LabelFlowException, label_flow_exception_handler
 from app.core.logging import logger
-from app.db.mongodb import close_db, init_db, is_db_connected
+from app.db.mongodb import close_db, init_db, is_db_connected, reconnect_db
 
 settings = get_settings()
 
@@ -17,15 +17,21 @@ async def lifespan(app: FastAPI):
     """Application lifespan context manager for startup and shutdown events."""
     logger.info("Starting LabelFlow application...")
     await init_db()
-    # Auto-heal any past missing tracking/waybill numbers & wrong order IDs in the background
+    # Defer heavy maintenance & disk healing cleanly so HTTP endpoints respond instantaneously on boot/reload
     try:
         import asyncio
         from app.services.master_sheet.service import master_sheet_service
         from app.api.v1.endpoints.cloud_vault import cleanup_expired_cloud_files
-        asyncio.create_task(master_sheet_service.heal_all_missing_waybills())
-        asyncio.create_task(master_sheet_service.heal_all_wrong_order_ids())
-        # Enforce 30-day active retention & 60-day trash auto-purge
-        asyncio.create_task(master_sheet_service.enforce_retention_policy())
+
+        async def _deferred_startup_maintenance():
+            try:
+                await asyncio.sleep(15)
+                await asyncio.to_thread(cleanup_expired_cloud_files)
+                await master_sheet_service.enforce_retention_policy()
+            except asyncio.CancelledError:
+                pass
+            except Exception as ex:
+                logger.warning("Deferred maintenance notice: %s", str(ex))
 
         async def periodic_retention_worker():
             while True:
@@ -37,14 +43,35 @@ async def lifespan(app: FastAPI):
                 except Exception as ex:
                     logger.warning("Periodic retention error: %s", str(ex))
 
+        asyncio.create_task(_deferred_startup_maintenance())
         asyncio.create_task(periodic_retention_worker())
-        # Periodic 48-hour cloud vault disk cleanup
-        cleanup_expired_cloud_files()
+
+        if not is_db_connected():
+            async def _atlas_auto_reconnect_loop():
+                while not is_db_connected():
+                    try:
+                        await asyncio.sleep(60)
+                        if is_db_connected():
+                            break
+                        if await reconnect_db():
+                            logger.info("Background MongoDB Atlas reconnect succeeded.")
+                            break
+                    except asyncio.CancelledError:
+                        break
+                    except Exception as ex:
+                        logger.debug("Background Atlas reconnect retry notice: %s", str(ex))
+
+            asyncio.create_task(_atlas_auto_reconnect_loop())
     except Exception as e:
-        logger.warning("Could not schedule background healers: %s", str(e))
+        logger.warning("Could not schedule background maintenance: %s", str(e))
 
     yield
     logger.info("Shutting down LabelFlow application...")
+    try:
+        from app.services.pdf.worker_pool import shutdown_process_pool
+        shutdown_process_pool()
+    except Exception:
+        pass
     await close_db()
 
 

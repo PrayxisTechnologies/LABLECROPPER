@@ -1,6 +1,7 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
+import Link from "next/link";
 import { Header } from "@/components/Header";
 import { Footer } from "@/components/Footer";
 import { MeeshoSeoContent } from "@/components/MeeshoSeoContent";
@@ -15,6 +16,7 @@ import { AmbiguityResolverModal } from "@/components/AmbiguityResolverModal";
 import { LabelProcessingHistory } from "@/components/LabelProcessingHistory";
 import { DuplicateLabelsAlert } from "@/components/DuplicateLabelsAlert";
 import { ExtensionSyncPanel } from "@/components/ExtensionSyncPanel";
+import { StockDeductionBanner } from "@/components/StockDeductionBanner";
 import {
   UploadedFileItem,
   ProcessingConfig,
@@ -36,6 +38,7 @@ import {
   apiResolveAmbiguity,
 } from "@/lib/api-auth";
 import { DEFAULT_CONFIG, loadSavedConfig, saveUserConfig } from "@/lib/storage";
+import { trackSeoEvent } from "@/lib/analytics";
 import {
   LocalProcessingItem,
   clearLocalProcessingHistory,
@@ -56,12 +59,15 @@ export default function CropLabelsPage({
   platformTitle,
   platformSubtitle,
 }: PlatformCropperProps) {
-  const { isAuthenticated } = useAuth();
+  const { user, isAuthenticated } = useAuth();
   const [files, setFiles] = useState<UploadedFileItem[]>([]);
   const [backendOnline, setBackendOnline] = useState<boolean | null>(null);
   const [backendVersion, setBackendVersion] = useState<string>("1.0.0");
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number>(0);
+  const [processingStage, setProcessingStage] = useState<string>("Ready");
+  const [progressTelemetry, setProgressTelemetry] = useState<import("@/lib/api").JobTelemetry | null>(null);
 
   // Auto-loaded from localStorage (Default: SKU + Delivery partner)
   const [processingConfig, setProcessingConfig] = useState<ProcessingConfig>(DEFAULT_CONFIG);
@@ -70,6 +76,47 @@ export default function CropLabelsPage({
     useState<ProcessingJobResponse | null>(null);
   const [showAmbiguityModal, setShowAmbiguityModal] = useState<boolean>(false);
   const [localHistory, setLocalHistory] = useState<LocalProcessingItem[]>([]);
+  const [previewFocusState, setPreviewFocusState] = useState<{
+    label: string;
+    pages: number[];
+    activeIdx: number;
+    nonce: number;
+  } | null>(null);
+
+  useEffect(() => {
+    setPreviewFocusState(null);
+  }, [processingResult?.job_id]);
+
+  const handleJumpToPdfPages = (targetPages: number[], label: string) => {
+    if (!targetPages || targetPages.length === 0) return;
+    setPreviewFocusState((prev) => {
+      const isSameTarget =
+        prev &&
+        prev.label === label &&
+        prev.pages.length === targetPages.length &&
+        prev.pages[0] === targetPages[0];
+      const nextIdx = isSameTarget ? (prev.activeIdx + 1) % targetPages.length : 0;
+      return {
+        label,
+        pages: targetPages,
+        activeIdx: nextIdx,
+        nonce: (prev?.nonce || 0) + 1,
+      };
+    });
+  };
+
+  const handleStepPreviewFocus = (delta: number) => {
+    setPreviewFocusState((prev) => {
+      if (!prev || prev.pages.length === 0) return prev;
+      const len = prev.pages.length;
+      const nextIdx = (prev.activeIdx + delta + len) % len;
+      return {
+        ...prev,
+        activeIdx: nextIdx,
+        nonce: prev.nonce + 1,
+      };
+    });
+  };
 
   // Load saved preferences & local 48-hour history on mount
   useEffect(() => {
@@ -160,10 +207,35 @@ export default function CropLabelsPage({
 
     setIsProcessing(true);
     setErrorMessage(null);
+    setUploadProgress(1);
+    setProcessingStage("Uploading");
+    setProgressTelemetry(null);
+    trackSeoEvent("label_processing_start", {
+      marketplace: platformName || "Meesho",
+      file_count: rawFiles.length,
+      output_format: configToUse.output_format,
+    });
 
     try {
-      const response = await processLabelsOnBackend(rawFiles, configToUse, platformName);
+      const response = await processLabelsOnBackend(
+        rawFiles,
+        configToUse,
+        platformName,
+        (pct, stage, telemetry) => {
+          setUploadProgress(pct);
+          setProcessingStage(stage);
+          if (telemetry) setProgressTelemetry(telemetry);
+        }
+      );
       setProcessingResult(response);
+      trackSeoEvent("label_processing_complete", {
+        marketplace: response.marketplace || platformName || "Meesho",
+        label_count: response.total_labels_generated,
+        output_format: response.config.output_format,
+      });
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("labelflow-stock-updated"));
+      }
 
       // Auto-save guest / local 48-hour processing history
       const totalBytes = rawFiles.reduce((acc, f) => acc + f.size, 0);
@@ -246,6 +318,10 @@ export default function CropLabelsPage({
         err instanceof Error
           ? err.message
           : "An unexpected error occurred while generating shipping labels.";
+      if (msg.toLowerCase().includes("wrong platform")) {
+        setFiles([]);
+        setProcessingResult(null);
+      }
       setErrorMessage(msg);
     } finally {
       setIsProcessing(false);
@@ -445,24 +521,32 @@ export default function CropLabelsPage({
     }));
   };
 
-  const handleUpdateBatch = ({
+  const handleUpdateBatch = async ({
     sort,
     excluded_main_skus,
     excluded_skus,
     excluded_couriers,
+    excluded_marketplaces = [],
     smart_sku_detection,
   }: {
     sort: SortOption;
     excluded_main_skus: string[];
     excluded_skus: string[];
     excluded_couriers: string[];
+    excluded_marketplaces?: string[];
     smart_sku_detection?: boolean;
   }) => {
     const updatedConfig: ProcessingConfig = {
       ...processingConfig,
       sort_by: sort,
       enable_sku_picklist:
-        sort === "sku" || sort === "sku_courier"
+        sort === "sku" ||
+        sort === "sku_courier" ||
+        sort === "marketplace_sku_courier" ||
+        sort === "sku_marketplace_courier" ||
+        sort === "courier_sku_marketplace" ||
+        sort === "courier_marketplace_sku" ||
+        sort === "sku_courier_marketplace"
           ? true
           : processingConfig.enable_sku_picklist,
       smart_sku_detection:
@@ -472,10 +556,33 @@ export default function CropLabelsPage({
       excluded_main_skus,
       excluded_skus,
       excluded_couriers,
+      excluded_marketplaces,
       excluded_order_ids: processingConfig.excluded_order_ids || [],
     };
     setProcessingConfig(updatedConfig);
     saveUserConfig(updatedConfig);
+
+    if (processingResult?.job_id) {
+      setIsProcessing(true);
+      setErrorMessage(null);
+      try {
+        const updated = await apiResolveAmbiguity(
+          processingResult.job_id,
+          [],
+          updatedConfig as unknown as Record<string, unknown>
+        );
+        setProcessingResult(updated);
+        if (typeof window !== "undefined") {
+          window.dispatchEvent(new Event("labelflow-stock-updated"));
+        }
+        return;
+      } catch {
+        // fallback below
+      } finally {
+        setIsProcessing(false);
+      }
+    }
+
     if (files.length > 0) {
       executeProcessing(
         files.map((f) => f.file),
@@ -548,42 +655,111 @@ export default function CropLabelsPage({
     );
   };
 
-  const handleConfirmSku = async ({
-    oldSku,
-    newSku,
-    keyword,
-  }: {
-    oldSku: string;
-    newSku: string;
-    keyword: string;
-  }) => {
+  const handleConfirmSku = async (
+    param:
+      | {
+          oldSku: string;
+          newSku: string;
+          keyword: string;
+        }
+      | {
+          resolutions: Array<{
+            oldSku: string;
+            newSku: string;
+            keyword: string;
+          }>;
+          config?: {
+            sort: SortOption;
+            excluded_main_skus: string[];
+            excluded_skus: string[];
+            excluded_couriers: string[];
+            excluded_marketplaces?: string[];
+            smart_sku_detection?: boolean;
+          };
+        }
+  ) => {
     if (!processingResult) return;
     setIsProcessing(true);
     setErrorMessage(null);
 
     try {
-      const kws = (keyword || oldSku)
-        .split(/[,;\n\r]+/)
-        .map((k) => k.trim())
-        .filter(Boolean);
-      const uniqueKws = kws.length > 0 ? Array.from(new Set(kws)) : [oldSku];
+      let resolutions: Array<{
+        raw_product_text: string;
+        chosen_sku: string;
+        matching_keyword: string;
+        remember_rule: boolean;
+        job_id: string;
+      }> = [];
+      let nextConfigPayload: Record<string, unknown> | undefined = undefined;
 
-      const resolutions = uniqueKws.map((kw) => ({
-        raw_product_text: oldSku,
-        chosen_sku: newSku,
-        matching_keyword: kw,
-        remember_rule: true,
-        job_id: processingResult.job_id,
-      }));
+      if ("resolutions" in param && Array.isArray(param.resolutions)) {
+        for (const item of param.resolutions) {
+          const kws = (item.keyword || item.oldSku)
+            .split(/[,;\n\r]+/)
+            .map((k) => k.trim())
+            .filter(Boolean);
+          const uniqueKws = kws.length > 0 ? Array.from(new Set(kws)) : [item.oldSku];
+          for (const kw of uniqueKws) {
+            resolutions.push({
+              raw_product_text: item.oldSku,
+              chosen_sku: item.newSku,
+              matching_keyword: kw,
+              remember_rule: true,
+              job_id: processingResult.job_id,
+            });
+          }
+        }
+        if (param.config) {
+          const updatedConfig: ProcessingConfig = {
+            ...processingConfig,
+            sort_by: param.config.sort,
+            smart_sku_detection:
+              param.config.smart_sku_detection !== undefined
+                ? param.config.smart_sku_detection
+                : processingConfig.smart_sku_detection,
+            excluded_main_skus: param.config.excluded_main_skus,
+            excluded_skus: param.config.excluded_skus,
+            excluded_couriers: param.config.excluded_couriers,
+            excluded_marketplaces: param.config.excluded_marketplaces || [],
+            excluded_order_ids: processingConfig.excluded_order_ids || [],
+          };
+          setProcessingConfig(updatedConfig);
+          saveUserConfig(updatedConfig);
+          nextConfigPayload = updatedConfig as unknown as Record<string, unknown>;
+        }
+      } else if ("oldSku" in param) {
+        const { oldSku, newSku, keyword } = param;
+        const kws = (keyword || oldSku)
+          .split(/[,;\n\r]+/)
+          .map((k) => k.trim())
+          .filter(Boolean);
+        const uniqueKws = kws.length > 0 ? Array.from(new Set(kws)) : [oldSku];
 
-      const updated = await apiResolveAmbiguity(processingResult.job_id, resolutions);
+        resolutions = uniqueKws.map((kw) => ({
+          raw_product_text: oldSku,
+          chosen_sku: newSku,
+          matching_keyword: kw,
+          remember_rule: true,
+          job_id: processingResult.job_id,
+        }));
+      }
+
+      const updated = await apiResolveAmbiguity(
+        processingResult.job_id,
+        resolutions,
+        nextConfigPayload
+      );
       setProcessingResult(updated);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("labelflow-stock-updated"));
+      }
     } catch (err: unknown) {
       const msg =
         err instanceof Error
           ? err.message
           : "Failed to confirm and update SKU.";
       setErrorMessage(msg);
+      throw err;
     } finally {
       setIsProcessing(false);
     }
@@ -627,17 +803,25 @@ export default function CropLabelsPage({
               </div>
             )}
 
-          {/* Duplicate Orders Detection Banner & Inspector */}
-          <DuplicateLabelsAlert
-            duplicateLabels={processingResult.duplicate_labels || []}
-            allLabelsDuplicate={Boolean(processingResult.all_labels_duplicate)}
-            excludedDuplicatesCount={processingResult.excluded_duplicates_count || 0}
-            totalLabelsGenerated={processingResult.total_labels_generated}
-            onExcludeAllDuplicates={handleExcludeAllDuplicates}
-            onExcludeSelectedDuplicates={handleExcludeSelectedDuplicates}
-            onResetBatch={handleResetBatch}
-            onRestoreDuplicates={handleRestoreDuplicates}
+          {/* Live Stock Deduction Summary Banner */}
+          <StockDeductionBanner
+            user={user}
+            summary={processingResult.stock_deduction_summary}
           />
+
+          {/* Duplicate Orders Detection Banner & Inspector */}
+          {user?.settings?.duplicate_order_warning_enabled !== false && (
+            <DuplicateLabelsAlert
+              duplicateLabels={processingResult.duplicate_labels || []}
+              allLabelsDuplicate={Boolean(processingResult.all_labels_duplicate)}
+              excludedDuplicatesCount={processingResult.excluded_duplicates_count || 0}
+              totalLabelsGenerated={processingResult.total_labels_generated}
+              onExcludeAllDuplicates={handleExcludeAllDuplicates}
+              onExcludeSelectedDuplicates={handleExcludeSelectedDuplicates}
+              onResetBatch={handleResetBatch}
+              onRestoreDuplicates={handleRestoreDuplicates}
+            />
+          )}
 
           {/* Side-by-side Split Workspace: Left = SKU Filters, Right = Generated 4x6 Label */}
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 lg:gap-5 items-stretch">
@@ -658,6 +842,8 @@ export default function CropLabelsPage({
                 activeExcludedSkus={processingConfig.excluded_skus || []}
                 activeExcludedCouriers={processingConfig.excluded_couriers || []}
                 smartSkuDetection={Boolean(processingConfig.smart_sku_detection)}
+                pages={processingResult.pages || []}
+                onJumpToPage={handleJumpToPdfPages}
                 onUpdateBatch={handleUpdateBatch}
                 onConfirmSku={handleConfirmSku}
               />
@@ -668,6 +854,21 @@ export default function CropLabelsPage({
               <LabelPreviewer
                 result={processingResult}
                 onReset={handleResetBatch}
+                focusPage={previewFocusState ? previewFocusState.pages[previewFocusState.activeIdx] : 1}
+                focusNonce={previewFocusState?.nonce || 0}
+                focusInfo={
+                  previewFocusState
+                    ? {
+                        label: previewFocusState.label,
+                        page: previewFocusState.pages[previewFocusState.activeIdx],
+                        index: previewFocusState.activeIdx,
+                        total: previewFocusState.pages.length,
+                      }
+                    : null
+                }
+                onPrevFocusPage={() => handleStepPreviewFocus(-1)}
+                onNextFocusPage={() => handleStepPreviewFocus(1)}
+                onClearFocus={() => setPreviewFocusState(null)}
               />
             </div>
           </div>
@@ -696,13 +897,66 @@ export default function CropLabelsPage({
           {errorMessage && (
             <div
               role="alert"
-              className="p-4 rounded-xl bg-rose-950/60 border border-rose-500/50 text-rose-200 text-sm flex items-start justify-between space-x-3"
+              className="p-4 sm:p-5 rounded-2xl bg-rose-50 dark:bg-rose-950/60 border border-rose-300 dark:border-rose-500/50 text-rose-900 dark:text-rose-100 text-sm flex items-start justify-between space-x-3 shadow-sm animate-in fade-in"
             >
-              <span>{errorMessage}</span>
+              <div className="flex items-start space-x-3">
+                <div className="w-8 h-8 rounded-xl bg-rose-100 dark:bg-rose-500/20 border border-rose-300 dark:border-rose-500/40 flex items-center justify-center text-rose-600 dark:text-rose-400 shrink-0 mt-0.5">
+                  <svg className="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                    <circle cx="12" cy="12" r="10" />
+                    <line x1="12" y1="8" x2="12" y2="12" />
+                    <line x1="12" y1="16" x2="12.01" y2="16" />
+                  </svg>
+                </div>
+                <div className="space-y-2">
+                  {errorMessage.toLowerCase().includes("wrong platform") && (
+                    <p className="font-bold text-rose-800 dark:text-rose-200 text-sm">
+                      Wrong Platform Label Detected
+                    </p>
+                  )}
+                  <p className="text-xs sm:text-sm leading-relaxed text-rose-800 dark:text-rose-200">
+                    {errorMessage.replace(/^Wrong Platform Label Detected:\s*/i, "")}
+                  </p>
+                  {errorMessage.toLowerCase().includes("wrong platform") && (
+                    <div className="flex flex-wrap items-center gap-2 pt-1 text-xs font-semibold">
+                      <Link
+                        href="/"
+                        className="px-3 py-1 rounded-lg bg-white dark:bg-navy-900 border border-rose-300 dark:border-rose-500/40 text-slate-800 dark:text-white hover:border-cyan-500 transition-colors"
+                      >
+                        All-in-One Home Cropper →
+                      </Link>
+                      {platformName !== "Meesho" && (
+                        <Link
+                          href="/meesho-label-cropper"
+                          className="px-3 py-1 rounded-lg bg-white dark:bg-navy-900 border border-rose-300 dark:border-rose-500/40 text-slate-800 dark:text-white hover:border-cyan-500 transition-colors"
+                        >
+                          Meesho Cropper
+                        </Link>
+                      )}
+                      {platformName !== "Flipkart" && (
+                        <Link
+                          href="/flipkart-label-cropper"
+                          className="px-3 py-1 rounded-lg bg-white dark:bg-navy-900 border border-rose-300 dark:border-rose-500/40 text-slate-800 dark:text-white hover:border-cyan-500 transition-colors"
+                        >
+                          Flipkart Cropper
+                        </Link>
+                      )}
+                      {platformName !== "Snapdeal" && (
+                        <Link
+                          href="/snapdeal-label-cropper"
+                          className="px-3 py-1 rounded-lg bg-white dark:bg-navy-900 border border-rose-300 dark:border-rose-500/40 text-slate-800 dark:text-white hover:border-cyan-500 transition-colors"
+                        >
+                          Snapdeal Cropper
+                        </Link>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
               <button
                 type="button"
                 onClick={() => setErrorMessage(null)}
-                className="text-rose-400 hover:text-white"
+                className="text-rose-500 dark:text-rose-400 hover:text-rose-900 dark:hover:text-white text-lg leading-none px-1 cursor-pointer"
+                aria-label="Dismiss error"
               >
                 ×
               </button>
@@ -720,6 +974,10 @@ export default function CropLabelsPage({
               onFilesSelected={handleFilesSelected}
               onError={(msg) => setErrorMessage(msg)}
               disabled={isProcessing}
+              isProcessing={isProcessing}
+              progressPercent={uploadProgress}
+              processingStage={processingStage}
+              telemetry={progressTelemetry}
             />
 
             <FileList
@@ -728,29 +986,6 @@ export default function CropLabelsPage({
               onClearAll={handleClearAll}
               disabled={isProcessing}
             />
-
-            {/* High-speed Single-Step Processing Progress Indicator */}
-            {isProcessing && (
-              <div className="w-full bg-white dark:bg-[#0C182B] border border-cyan-500/40 dark:border-cyan-neon/40 rounded-2xl p-5 shadow-xl animate-in fade-in duration-150">
-                <div className="flex items-center space-x-3">
-                  <div className="w-6 h-6 border-3 border-cyan-600 dark:border-cyan-neon border-t-transparent rounded-full animate-spin" />
-                  <div>
-                    <h4 className="text-sm sm:text-base font-bold text-slate-900 dark:text-white flex items-center space-x-2">
-                      <span>Cropping & Organizing {platformName} Labels...</span>
-                      <span className="text-xs px-2 py-0.5 rounded-full bg-cyan-100 dark:bg-cyan-neon/15 text-cyan-700 dark:text-cyan-neon font-mono">
-                        Fast Pipeline
-                      </span>
-                    </h4>
-                    <p className="text-xs text-slate-600 dark:text-slate-400 mt-0.5">
-                      Extracting 4×6 thermal pages • Grouping by Main SKU & Delivery Partner
-                    </p>
-                  </div>
-                </div>
-                <div className="w-full bg-slate-200 dark:bg-navy-800 h-1.5 rounded-full overflow-hidden mt-3.5">
-                  <div className="bg-gradient-to-r from-cyan-500 via-cyan-400 to-purple-brand h-full w-3/4 animate-pulse rounded-full" />
-                </div>
-              </div>
-            )}
 
             <AdvancedOptions
               config={processingConfig}

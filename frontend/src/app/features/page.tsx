@@ -1,106 +1,109 @@
-"use client";
-
-import React from "react";
+import type { Metadata } from "next";
 import Link from "next/link";
 import { Header } from "@/components/Header";
 import { Footer } from "@/components/Footer";
+
+export const metadata: Metadata = {
+  title: "Shipping Label Cropping Software & Warehouse Fulfillment Features",
+  description:
+    "Explore LabelFlow's automated 4×6 thermal vector cropping, tax invoice removal, SKU & courier sorting (Valmo, Ekart, Delhivery, Shadowfax), duplicate order alerts, and CSV picklist generation.",
+  alternates: {
+    canonical: "/features",
+  },
+  openGraph: {
+    title: "Shipping Label Cropping Software & Fulfillment Features | LabelCropper",
+    description:
+      "Vector 4×6 thermal label cropping, courier partner sorting, GST invoice stripping, and warehouse picklists for Indian e-commerce sellers.",
+    type: "website",
+    url: "/features",
+  },
+};
 
 export default function FeaturesPage() {
   const features = [
     {
       title: "Smart Label Cropping & Layout Detection",
       description:
-        "Automatically identifies standard Meesho split-page layouts (top shipping label, bottom tax invoice). Safely extracts the shipping label and isolates customer tax invoices without ever clipping barcodes, QR codes, or recipient addresses.",
+        "Automatically identifies Meesho, Flipkart, and Snapdeal split-page layouts. Safely extracts the shipping label and isolates customer tax invoices without clipping barcodes, QR codes, or recipient addresses.",
       tag: "Rule-Based Safety",
-      icon: (
-        <svg className="w-6 h-6 text-cyan-neon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <path d="M6 2v14a2 2 0 0 0 2 2h14" />
-          <path d="M18 22V8a2 2 0 0 0-2-2H2" />
-        </svg>
-      ),
+      href: "/remove-tax-invoice-from-shipping-label",
+      cta: "Explore Invoice Removal →",
     },
     {
       title: "Deterministic Courier Partner Sorting",
       description:
-        "Detects logistics partners—including Delhivery, Shadowfax, Ekart, Valmo, Xpressbees, Ecom Express, Blue Dart, and DTDC—and groups print batches by carrier for rapid, error-free warehouse handoffs.",
+        "Detects logistics partners—including Valmo, Ekart, Delhivery, Shadowfax, Xpressbees, Ecom Express, Blue Dart, and DTDC—and groups print batches by carrier and SKU for fast warehouse handoffs.",
       tag: "Deterministic Carrier Engine",
-      icon: (
-        <svg className="w-6 h-6 text-purple-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <rect x="1" y="3" width="15" height="13" />
-          <polygon points="16 8 20 8 23 11 23 16 16 16 16 8" />
-          <circle cx="5.5" cy="18.5" r="2.5" />
-          <circle cx="18.5" cy="18.5" r="2.5" />
-        </svg>
-      ),
+      href: "/sku-courier-label-sorter",
+      cta: "Explore SKU & Courier Sorter →",
     },
     {
       title: "Warehouse SKU Picklist Compilation",
       description:
-        "Aggregates order line items across all processed labels to generate a consolidated warehouse picklist CSV. Distinguishes item quantities from parcel counts so fulfillment staff can pick inventory before packing.",
+        "Aggregates order line items across all processed labels to generate a consolidated warehouse picklist CSV. Distinguishes net item quantities from parcel counts so packing teams pick once.",
       tag: "CSV Export",
-      icon: (
-        <svg className="w-6 h-6 text-emerald-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-          <polyline points="14 2 14 8 20 8" />
-          <line x1="8" y1="13" x2="16" y2="13" />
-          <line x1="8" y1="17" x2="16" y2="17" />
-        </svg>
-      ),
+      href: "/warehouse-picklist-generator",
+      cta: "Explore Picklist Generator →",
     },
     {
       title: "Exact 4 × 6 Inch Direct Thermal Formatting",
       description:
-        "Outputs strict 288 × 432 pt thermal vector pages using PyMuPDF vector rendering. Maintains aspect ratio, prevents squishing or distortion, and produces razor-sharp barcodes for flawless handheld scanner reading.",
+        "Outputs strict 288 × 432 pt thermal vector pages using PyMuPDF vector rendering. Preserves aspect ratio, prevents squishing or distortion, and keeps barcodes sharp at 300+ DPI.",
       tag: "Vector Fidelity",
-      icon: (
-        <svg className="w-6 h-6 text-cyan-neon" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <polyline points="6 9 6 2 18 2 18 9" />
-          <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
-          <rect x="6" y="14" width="12" height="8" />
-        </svg>
-      ),
+      href: "/4x6-thermal-label-generator",
+      cta: "Explore 4×6 Thermal Generator →",
     },
     {
-      title: "Ambiguity Safeguard & Preservation",
+      title: "Multi-Process Bulk PDF Engine & Duplicate Guard",
       description:
-        "Never silently drops pages or crops uncertain content. If invoice borders are ambiguous or recipient details extend into unexpected zones, the full page is preserved and flagged for human review.",
+        "Processes large 500-file / 1000-label batches rapidly using chunked multi-process PDF workers and detects previously printed AWB/Order IDs to prevent double shipping.",
       tag: "Zero Data Loss",
-      icon: (
-        <svg className="w-6 h-6 text-amber-400" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z" />
-        </svg>
-      ),
+      href: "/meesho-label-cropper",
+      cta: "Try Meesho Bulk Cropper →",
     },
     {
-      title: "Live In-Browser Preview Before Download",
+      title: "Live In-Browser Preview & Direct Printing",
       description:
-        "Review your cropped 4×6 thermal pages, verify courier detection, and inspect SKU tags directly in your browser before committing to a print run or download.",
+        "Review your cropped 4×6 thermal pages, click any SKU to jump straight to that label in the PDF preview, and trigger direct thermal printing with zero manual steps.",
       tag: "Instant Feedback",
-      icon: (
-        <svg className="w-6 h-6 text-purple-300" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
-          <circle cx="12" cy="12" r="10" />
-          <line x1="2" y1="12" x2="22" y2="12" />
-          <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
-        </svg>
-      ),
+      href: "/",
+      cta: "Launch Cropper →",
     },
   ];
 
+  const jsonLd = {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: [
+      { "@type": "ListItem", position: 1, name: "Home", item: "https://labelcropper.prayxis.in/" },
+      { "@type": "ListItem", position: 2, name: "Features", item: "https://labelcropper.prayxis.in/features" },
+    ],
+  };
+
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-navy-900 text-slate-900 dark:text-white flex flex-col justify-between transition-colors duration-200">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd) }}
+      />
       <Header />
 
       <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8 w-full">
+        <nav aria-label="Breadcrumb" className="flex items-center space-x-2 text-xs text-slate-500 dark:text-slate-400">
+          <Link href="/" className="hover:text-cyan-600 dark:hover:text-cyan-neon">Home</Link>
+          <span>/</span>
+          <span className="text-slate-800 dark:text-slate-200">Features</span>
+        </nav>
+
         <div className="space-y-2 text-center max-w-2xl mx-auto">
           <div className="inline-flex items-center space-x-2 px-3 py-1 rounded-full bg-cyan-50 dark:bg-cyan-neon/10 border border-cyan-200 dark:border-cyan-neon/30 text-xs font-semibold text-cyan-600 dark:text-cyan-neon">
-            <span>Features Overview</span>
+            <span>Shipping Label Processing Software</span>
           </div>
           <h1 className="text-3xl sm:text-4xl font-extrabold text-slate-900 dark:text-white">
-            Built for High-Volume Sellers
+            Built for High-Volume E-Commerce Sellers
           </h1>
           <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-            Every feature in LabelFlow is designed to eliminate dispatch friction,
-            reduce paper waste, and prevent warehouse sorting mistakes across Meesho, Flipkart, Amazon, Myntra, and Snapdeal.
+            Every feature in LabelFlow is engineered to eliminate dispatch friction, reduce thermal paper waste, and prevent warehouse sorting mistakes across Meesho, Flipkart, and Snapdeal.
           </p>
         </div>
 
@@ -108,22 +111,27 @@ export default function FeaturesPage() {
           {features.map((item, idx) => (
             <div
               key={idx}
-              className="p-6 rounded-2xl bg-white dark:bg-navy-850/80 border border-slate-200 dark:border-navy-700/80 hover:border-cyan-500/50 dark:hover:border-cyan-neon/40 transition-all space-y-3 shadow-sm dark:shadow-card"
+              className="p-6 rounded-2xl bg-white dark:bg-navy-850/80 border border-slate-200 dark:border-navy-700/80 hover:border-cyan-500/50 dark:hover:border-cyan-neon/40 transition-all flex flex-col justify-between space-y-4 shadow-sm dark:shadow-card"
             >
-              <div className="flex items-center justify-between">
-                <div className="p-2.5 rounded-xl bg-slate-100 dark:bg-navy-800 border border-slate-200 dark:border-navy-700">
-                  {item.icon}
+              <div className="space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-[10px] font-semibold uppercase tracking-wider px-2.5 py-0.5 rounded-full bg-cyan-50 dark:bg-cyan-neon/10 text-cyan-700 dark:text-cyan-neon border border-cyan-200 dark:border-cyan-neon/30">
+                    {item.tag}
+                  </span>
                 </div>
-                <span className="text-[10px] font-semibold uppercase tracking-wider px-2 py-0.5 rounded-full bg-slate-100 dark:bg-navy-800 text-slate-600 dark:text-slate-300 border border-slate-200 dark:border-navy-700">
-                  {item.tag}
-                </span>
+                <h2 className="text-base font-bold text-slate-900 dark:text-white leading-snug">
+                  {item.title}
+                </h2>
+                <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {item.description}
+                </p>
               </div>
-              <h3 className="text-base font-bold text-slate-900 dark:text-white leading-snug">
-                {item.title}
-              </h3>
-              <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
-                {item.description}
-              </p>
+              <Link
+                href={item.href}
+                className="text-xs font-bold text-cyan-600 dark:text-cyan-neon hover:underline pt-2 inline-block"
+              >
+                {item.cta}
+              </Link>
             </div>
           ))}
         </div>
@@ -135,12 +143,18 @@ export default function FeaturesPage() {
           <p className="text-xs sm:text-sm text-slate-600 dark:text-slate-300 max-w-lg mx-auto">
             Upload your shipping batch now. Zero sign-up required, instant one-click generation.
           </p>
-          <div className="pt-2">
+          <div className="pt-2 flex flex-wrap justify-center gap-3">
             <Link
-              href="/"
+              href="/meesho-label-cropper"
               className="inline-flex px-6 py-3 rounded-xl bg-gradient-to-r from-cyan-neon to-purple-brand text-navy-950 font-bold text-sm shadow-glow hover:brightness-110 active:scale-95 transition-all"
             >
-              Start Cropping Labels
+              Meesho Label Cropper
+            </Link>
+            <Link
+              href="/flipkart-label-cropper"
+              className="inline-flex px-6 py-3 rounded-xl bg-white dark:bg-navy-900 border border-slate-300 dark:border-navy-700 text-slate-900 dark:text-white font-bold text-sm hover:border-cyan-500 transition-all"
+            >
+              Flipkart Label Cropper
             </Link>
           </div>
         </div>

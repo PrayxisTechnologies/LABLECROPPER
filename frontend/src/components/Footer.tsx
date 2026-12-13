@@ -24,8 +24,8 @@ export const Footer: React.FC = () => {
             </Link>
             
             <p className="text-xs sm:text-sm text-slate-500 dark:text-slate-400 leading-relaxed max-w-sm">
-              India&apos;s #1 high-speed vector shipping label cropper for Meesho, Flipkart, Amazon, and Myntra sellers. 
-              Crop A4 manifests to 4×6 direct thermal roll labels, remove tax invoices, and sort by SKU & courier partner in 1 click.
+              India&apos;s #1 free high-speed vector shipping label cropper for Meesho, Flipkart &amp; Snapdeal sellers.
+              Crop A4 PDF manifests to 4×6 direct thermal roll labels, auto-remove tax invoices, and sort by SKU &amp; courier partner in 1 click.
             </p>
 
             <div className="flex items-center space-x-3 pt-2 text-xs text-slate-500 dark:text-slate-400">
@@ -64,23 +64,7 @@ export const Footer: React.FC = () => {
               </li>
               <li>
                 <Link
-                  href="/amazon"
-                  className="hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors"
-                >
-                  Amazon Shipping Label Cropper
-                </Link>
-              </li>
-              <li>
-                <Link
-                  href="/myntra"
-                  className="hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors"
-                >
-                  Myntra Label Cropper
-                </Link>
-              </li>
-              <li>
-                <Link
-                  href="/snapdeal"
+                  href="/snapdeal-label-cropper"
                   className="hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors"
                 >
                   Snapdeal Label Cropper
@@ -88,10 +72,34 @@ export const Footer: React.FC = () => {
               </li>
               <li>
                 <Link
-                  href="/dashboard/skus"
+                  href="/4x6-thermal-label-generator"
                   className="hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors"
                 >
-                  SKU Picklist Generator
+                  4×6 Thermal Label Generator
+                </Link>
+              </li>
+              <li>
+                <Link
+                  href="/sku-courier-label-sorter"
+                  className="hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors"
+                >
+                  SKU &amp; Courier Label Sorter
+                </Link>
+              </li>
+              <li>
+                <Link
+                  href="/remove-tax-invoice-from-shipping-label"
+                  className="hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors"
+                >
+                  Remove Tax Invoice Tool
+                </Link>
+              </li>
+              <li>
+                <Link
+                  href="/warehouse-picklist-generator"
+                  className="hover:text-cyan-600 dark:hover:text-cyan-400 transition-colors"
+                >
+                  Warehouse Picklist Generator
                 </Link>
               </li>
             </ul>

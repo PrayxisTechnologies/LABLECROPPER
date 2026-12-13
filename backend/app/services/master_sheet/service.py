@@ -41,6 +41,7 @@ class MasterSheetService:
         marketplace: str = "Meesho",
         custom_pdf_name: Optional[str] = None,
         job_created_at: Optional[Any] = None,
+        is_printed: bool = False,
     ) -> int:
         """Record and deduplicate a batch of cropped labels into user's Master Sheet.
 
@@ -92,13 +93,13 @@ class MasterSheetService:
             # If order_id missing, equals wbl_id, or is a courier tracking number (e.g. 13409...):
             # Extract genuine order ID from raw label text
             if not order_id or order_id == wbl_id or (order_id.startswith("13409") and len(order_id) <= 15 and "_" not in order_id):
-                m_sub = re.search(r"\b(\d{16,22}_\d+)\b", raw_text)
+                m_sub = re.search(r"\b(\d{14,22}_\d+)\b", raw_text)
                 if m_sub:
-                    order_id = m_sub.group(1).strip()
+                    order_id = re.sub(r"\s+", "", m_sub.group(1)).strip()
                 else:
-                    m_fk = re.search(r"\b(OD\d{16,22})\b", raw_text, re.I)
+                    m_fk = re.search(r"\b(OD\s*[\-_]?\s*\d{12,24})\b", raw_text, re.I)
                     if m_fk:
-                        order_id = m_fk.group(1).strip()
+                        order_id = re.sub(r"[\s\-_]+", "", m_fk.group(1)).strip().upper()
                     else:
                         m_col = re.search(r"\bOrder\s*No\.?[\s\r\n]+(?:[^\n\r]*[\r\n]+){0,6}?(\d{15,22}(?:_\d+)?)\b", raw_text, re.I)
                         if m_col and m_col.group(1).strip() != wbl_id:
@@ -130,6 +131,12 @@ class MasterSheetService:
             output_page = lbl.get("output_page_index") or (idx + 1)
             input_file = lbl.get("filename")
 
+            # Normalize identifiers consistently across uploads
+            if order_id:
+                order_id = re.sub(r"\s+", "", order_id).strip().upper()
+            if wbl_id:
+                wbl_id = re.sub(r"\s+", "", wbl_id).strip().upper()
+
             # Fallback if no order_id found: fallback to wbl_id or unique job tag
             if not order_id:
                 if wbl_id:
@@ -143,6 +150,8 @@ class MasterSheetService:
                 "input_filename": input_file,
                 "page_number": output_page,
                 "created_at": now,
+                "is_printed": bool(is_printed),
+                **({"printed_at": now} if is_printed else {}),
             }
 
             prepared_items.append({
@@ -160,12 +169,18 @@ class MasterSheetService:
         existing_map: Dict[str, Dict[str, Any]] = {}
         if all_order_ids:
             try:
+                lookup_order_ids = set(all_order_ids)
+                for oid in all_order_ids:
+                    lookup_order_ids.add(oid.upper())
+                    lookup_order_ids.add(oid.lower())
                 existing_cursor = db.master_labels.find({
                     "$or": user_clauses,
-                    "order_id": {"$in": list(all_order_ids)},
+                    "order_id": {"$in": list(lookup_order_ids)},
                 })
                 async for doc in existing_cursor:
-                    existing_map[doc["order_id"]] = doc
+                    doc_oid = re.sub(r"\s+", "", str(doc.get("order_id") or "")).strip().upper()
+                    if doc_oid:
+                        existing_map[doc_oid] = doc
             except Exception as e:
                 logger.warning("Batch lookup error for master_labels: %s", str(e))
 
@@ -194,6 +209,17 @@ class MasterSheetService:
                 update_fields: Dict[str, Any] = {
                     "last_processed_at": now,
                 }
+
+                # Preserve existing printed status or promote if printed
+                was_printed = existing.get("is_printed") is True or (
+                    "is_printed" not in existing and bool(existing_apps)
+                )
+                if is_printed or was_printed:
+                    update_fields["is_printed"] = True
+                    if is_printed and not existing.get("printed_at"):
+                        update_fields["printed_at"] = now
+                elif "is_printed" not in existing:
+                    update_fields["is_printed"] = False
 
                 # Keep earliest first_processed_at
                 if not existing.get("first_processed_at") or now < existing.get("first_processed_at", now):
@@ -247,6 +273,8 @@ class MasterSheetService:
                     "appearances": [appearance],
                     "first_processed_at": now,
                     "last_processed_at": now,
+                    "is_printed": bool(is_printed),
+                    "printed_at": now if is_printed else None,
                 }
 
                 if can_bulk:
@@ -847,6 +875,7 @@ class MasterSheetService:
 
                     marketplace = job.get("marketplace") or "Meesho"
                     custom_pdf_name = job.get("formatted_filename")
+                    job_is_printed = job.get("is_printed") is not False
 
                     rec = await self.record_batch_labels(
                         user_id=user_id,
@@ -855,6 +884,7 @@ class MasterSheetService:
                         marketplace=marketplace,
                         custom_pdf_name=custom_pdf_name,
                         job_created_at=job_created_at,
+                        is_printed=job_is_printed,
                     )
                     synced_count += rec
                     logger.info("Auto-synced %d labels for job %s into Master Sheet", rec, job_id)
@@ -899,6 +929,139 @@ class MasterSheetService:
             return del_res.deleted_count
         except Exception as err:
             logger.warning("Failed to delete labels for job %s: %s", job_id, str(err))
+            return 0
+
+    async def mark_job_printed(self, user_id: Optional[str], job_id: str) -> int:
+        """Mark all Master Sheet labels and appearances for a job as printed when the user triggers Print."""
+        db = get_db()
+        if db is None or not job_id:
+            return 0
+
+        now = datetime.now(timezone.utc)
+        query: Dict[str, Any] = {"appearances.job_id": job_id}
+        if user_id:
+            query = {
+                "$and": [
+                    {"$or": _get_user_clauses(user_id)},
+                    {"appearances.job_id": job_id},
+                ]
+            }
+
+        affected = 0
+        try:
+            docs = await db.master_labels.find(query).to_list(length=10000)
+            for doc in docs:
+                appearances = doc.get("appearances") or []
+                for app in appearances:
+                    if app.get("job_id") == job_id:
+                        app["is_printed"] = True
+                        app["printed_at"] = now
+
+                await db.master_labels.update_one(
+                    {"_id": doc["_id"]},
+                    {
+                        "$set": {
+                            "appearances": appearances,
+                            "is_printed": True,
+                            "printed_at": now,
+                        }
+                    },
+                )
+                affected += 1
+
+            # Safety backfill: if this job wasn't recorded in master_labels yet, record it from disk as printed
+            if affected == 0 and user_id:
+                settings = get_settings()
+                job_dir = Path(settings.STORAGE_DIR) / "jobs" / job_id
+                labels_file = job_dir / "candidate_labels.json"
+                report_file = job_dir / "processing_report.json"
+                if labels_file.exists():
+                    try:
+                        c_labels = json.loads(labels_file.read_text(encoding="utf-8"))
+                        rep = json.loads(report_file.read_text(encoding="utf-8")) if report_file.exists() else {}
+                        if report_file.exists():
+                            page_map = {
+                                (p.get("input_filename"), p.get("page_number")): p.get("output_page_index")
+                                for p in rep.get("pages", [])
+                                if p.get("output_page_index")
+                            }
+                            for lbl in c_labels:
+                                fn = lbl.get("filename")
+                                pno = (lbl.get("pno", 0) + 1)
+                                if (fn, pno) in page_map:
+                                    lbl["output_page_index"] = page_map[(fn, pno)]
+                        affected = await self.record_batch_labels(
+                            user_id=user_id,
+                            job_id=job_id,
+                            labels=c_labels,
+                            marketplace=rep.get("marketplace") or "Meesho",
+                            custom_pdf_name=rep.get("formatted_filename"),
+                            job_created_at=rep.get("created_at"),
+                            is_printed=True,
+                        )
+                    except Exception as e_bf:
+                        logger.warning("Failed fallback record during mark_job_printed for %s: %s", job_id, str(e_bf))
+
+            logger.info("Marked %d Master Sheet orders as printed for job %s", affected, job_id)
+            return affected
+        except Exception as e:
+            logger.warning("Error marking Master Sheet labels printed for job %s: %s", job_id, str(e))
+            return 0
+
+    async def mark_job_page_printed(self, job_id: str, page_number: int) -> None:
+        """Mark a specific single label (job_id + page_number) as printed in Master Sheet."""
+        db = get_db()
+        if db is None or not job_id:
+            return
+        now = datetime.now(timezone.utc)
+        try:
+            docs = await db.master_labels.find({"appearances.job_id": job_id}).to_list(length=5000)
+            for doc in docs:
+                appearances = doc.get("appearances") or []
+                matched_page = False
+                for app in appearances:
+                    if app.get("job_id") == job_id and int(app.get("page_number", 0)) == int(page_number):
+                        app["is_printed"] = True
+                        app["printed_at"] = now
+                        matched_page = True
+                if matched_page:
+                    await db.master_labels.update_one(
+                        {"_id": doc["_id"]},
+                        {"$set": {"appearances": appearances, "is_printed": True, "printed_at": now}},
+                    )
+        except Exception as e:
+            logger.warning("Error marking single page printed (%s p.%s): %s", job_id, page_number, str(e))
+
+    async def mark_labels_printed_by_ids(self, user_id: str, label_ids: List[str]) -> int:
+        """Mark multiple selected Master Sheet labels as printed."""
+        db = get_db()
+        if db is None or not user_id or not label_ids:
+            return 0
+        now = datetime.now(timezone.utc)
+        try:
+            user_clauses = _get_user_clauses(user_id)
+            raw_ids = [ObjectId(lid) for lid in label_ids if ObjectId.is_valid(lid)]
+            str_ids = [str(lid) for lid in label_ids]
+            docs = await db.master_labels.find({
+                "$and": [
+                    {"$or": user_clauses},
+                    {"$or": [{"_id": {"$in": raw_ids}}, {"_id": {"$in": str_ids}}]},
+                ]
+            }).to_list(length=2000)
+            updated = 0
+            for doc in docs:
+                appearances = doc.get("appearances") or []
+                if appearances:
+                    appearances[-1]["is_printed"] = True
+                    appearances[-1]["printed_at"] = now
+                await db.master_labels.update_one(
+                    {"_id": doc["_id"]},
+                    {"$set": {"appearances": appearances, "is_printed": True, "printed_at": now}},
+                )
+                updated += 1
+            return updated
+        except Exception as e:
+            logger.warning("Error marking selected labels printed: %s", str(e))
             return 0
 
     async def trash_job_labels(self, user_id: str, job_id: str) -> int:
@@ -1257,6 +1420,8 @@ class MasterSheetService:
             "appearances": 1,
             "first_processed_at": 1,
             "last_processed_at": 1,
+            "is_printed": 1,
+            "printed_at": 1,
         }
 
         # Base filter for current subpage without search or date filter (strictly active records <= 30d)
@@ -1346,6 +1511,7 @@ class MasterSheetService:
         # Build items list
         items: List[MasterLabelItem] = []
         for doc in raw_items:
+            doc_is_printed = doc.get("is_printed") is not False
             appearances = [
                 LabelAppearance(
                     job_id=a.get("job_id", ""),
@@ -1353,6 +1519,8 @@ class MasterSheetService:
                     input_filename=a.get("input_filename"),
                     page_number=a.get("page_number", 1),
                     created_at=a.get("created_at", doc.get("last_processed_at")),
+                    is_printed=a.get("is_printed") if "is_printed" in a else doc_is_printed,
+                    printed_at=a.get("printed_at"),
                 )
                 for a in doc.get("appearances", [])
                 if not a.get("is_trashed")
@@ -1371,6 +1539,8 @@ class MasterSheetService:
                     appearances=appearances,
                     first_processed_at=doc.get("first_processed_at", now),
                     last_processed_at=doc.get("last_processed_at", now),
+                    is_printed=doc_is_printed,
+                    printed_at=doc.get("printed_at"),
                 )
             )
 

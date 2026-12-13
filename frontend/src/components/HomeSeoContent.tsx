@@ -12,7 +12,7 @@ const HOME_FAQS: FAQItem[] = [
   {
     question: "What is LabelCropper and who is it designed for?",
     answer:
-      "LabelCropper (by Prayxis Technologies) is a free, high-speed online utility engineered for Indian e-commerce sellers on Meesho, Flipkart, Amazon, Myntra, and Snapdeal. It converts raw A4 bulk manifests into standard 4×6 inch (100×150 mm) direct thermal roll stickers, removes unwanted tax invoices, and organizes packages by SKU and delivery partner (Valmo, Ekart, Shadowfax, Delhivery).",
+      "LabelCropper (by Prayxis Technologies) is a free, high-speed online 4×6 shipping label cropper built for Indian e-commerce sellers on Meesho, Flipkart, and Snapdeal (with Amazon and Myntra support coming soon). It converts raw A4 bulk manifests into standard 4×6 inch (100×150 mm) direct thermal roll stickers, removes unwanted tax invoices, and organizes packages by SKU and delivery partner (Valmo, Ekart, Delhivery, Shadowfax).",
   },
   {
     question: "How does LabelCropper preserve barcode scannability?",
@@ -22,7 +22,7 @@ const HOME_FAQS: FAQItem[] = [
   {
     question: "Which marketplaces are currently supported?",
     answer:
-      "LabelCropper provides built-in crop and parsing logic for Meesho, Flipkart (Ekart logistics), Amazon Easy Ship & FBA, Myntra, and Snapdeal. If you sell on another portal, our universal PDF auto-cropper will automatically isolate the label rectangle.",
+      "LabelCropper currently provides dedicated 4×6 crop, tax-invoice removal, and SKU extraction for Meesho (Valmo, Shadowfax, Delhivery, Xpressbees), Flipkart & Shopsy (Ekart Logistics), and Snapdeal (Delhivery, Shadowfax, COD/Prepaid packslips). Dedicated Amazon Easy Ship and Myntra croppers are upcoming!",
   },
   {
     question: "Is there any cost, monthly subscription, or watermark?",
@@ -95,16 +95,24 @@ export const HomeSeoContent: React.FC = () => {
             Flipkart Cropper (Ekart)
           </Link>
           <Link
-            href="/amazon"
-            className="px-4 py-2 rounded-xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/50 text-amber-700 dark:text-amber-300 hover:border-amber-500 transition-colors"
+            href="/snapdeal-label-cropper"
+            className="px-4 py-2 rounded-xl bg-rose-50 dark:bg-rose-950/30 border border-rose-200 dark:border-rose-800/50 text-rose-700 dark:text-rose-300 hover:border-rose-500 transition-colors"
           >
-            Amazon Easy Ship &amp; FBA
+            Snapdeal Cropper (Delhivery / Shadowfax)
+          </Link>
+          <Link
+            href="/amazon"
+            className="px-4 py-2 rounded-xl bg-amber-50/70 dark:bg-amber-950/20 border border-amber-200 dark:border-amber-800/40 text-amber-700 dark:text-amber-300 hover:border-amber-500 transition-colors inline-flex items-center space-x-1.5"
+          >
+            <span>Amazon Easy Ship</span>
+            <span className="text-[9px] uppercase px-1.5 py-0.2 rounded bg-amber-200/80 dark:bg-amber-500/20">Soon</span>
           </Link>
           <Link
             href="/myntra"
-            className="px-4 py-2 rounded-xl bg-purple-50 dark:bg-purple-950/30 border border-purple-200 dark:border-purple-800/50 text-purple-700 dark:text-purple-300 hover:border-purple-500 transition-colors"
+            className="px-4 py-2 rounded-xl bg-purple-50/70 dark:bg-purple-950/20 border border-purple-200 dark:border-purple-800/40 text-purple-700 dark:text-purple-300 hover:border-purple-500 transition-colors inline-flex items-center space-x-1.5"
           >
-            Myntra Logistics
+            <span>Myntra Logistics</span>
+            <span className="text-[9px] uppercase px-1.5 py-0.2 rounded bg-amber-200/80 dark:bg-amber-500/20 text-amber-800 dark:text-amber-300">Soon</span>
           </Link>
         </div>
       </section>
@@ -129,7 +137,7 @@ export const HomeSeoContent: React.FC = () => {
               Upload Batch PDF
             </h3>
             <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-              Drop your bulk shipping label PDF from Meesho, Flipkart, or Amazon. Supports files up to 50MB and 500+ pages.
+              Drop your bulk shipping label PDF from Meesho, Flipkart, or Snapdeal. Supports multi-file batching and 500+ pages.
             </p>
           </div>
 
@@ -246,10 +254,45 @@ export const HomeSeoContent: React.FC = () => {
         </h3>
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs sm:text-sm">
           <Link
+            href="/4x6-thermal-label-generator"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>4×6 Thermal Label Generator (Vector PDF)</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/sku-courier-label-sorter"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>SKU &amp; Courier Wise Shipping Label Sorter</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/remove-tax-invoice-from-shipping-label"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Remove Tax Invoice from Shipping Labels</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/warehouse-picklist-generator"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Warehouse Picklist CSV Generator</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
             href="/blogs/how-to-crop-meesho-shipping-labels-4x6-thermal-printer"
             className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
           >
             <span>How to Crop Meesho Labels (Complete Guide)</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/blogs/meesho-label-cropper-online-free-tool-guide-2026"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Meesho Label Crop Kaise Kare (Hinglish)</span>
             <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
           </Link>
           <Link
@@ -271,6 +314,27 @@ export const HomeSeoContent: React.FC = () => {
             className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
           >
             <span>Warehouse SKU &amp; Courier Sorting Methodology</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/blogs/thermal-barcode-blurry-dpi-fix-meesho-flipkart"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Fix Blurry 4×6 Thermal Barcodes (DPI Guide)</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/blogs/snapdeal-shipping-label-cropper-4x6-thermal-guide"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Snapdeal 4×6 Label Cropper &amp; SKU Guide</span>
+            <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
+          </Link>
+          <Link
+            href="/blogs/how-to-print-shipping-labels-without-tax-invoices"
+            className="p-3.5 rounded-xl bg-white/70 dark:bg-navy-850/70 border border-slate-200 dark:border-navy-700 hover:border-cyan-500 transition-all font-medium flex items-center justify-between group"
+          >
+            <span>Remove Tax Invoices from 4×6 Labels</span>
             <span className="text-cyan-500 group-hover:translate-x-1 transition-transform">→</span>
           </Link>
         </div>

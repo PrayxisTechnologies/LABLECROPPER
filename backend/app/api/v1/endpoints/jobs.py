@@ -188,9 +188,10 @@ async def get_job_history(
     trash_count = 0
 
     if db is not None and user_id:
-        user_clauses = _get_user_clauses(user_id)
-        active_query = {"$and": [{"$or": user_clauses}, {"is_trashed": {"$ne": True}}]}
-        trash_query = {"$and": [{"$or": user_clauses}, {"is_trashed": True}]}
+        from app.api.v1.endpoints.skus import _get_user_id_values
+        user_id_vals = _get_user_id_values(user_id, current_user.get("email") if current_user else None)
+        active_query = {"user_id": {"$in": user_id_vals}, "is_trashed": {"$ne": True}}
+        trash_query = {"user_id": {"$in": user_id_vals}, "is_trashed": True}
         query = trash_query if trash else active_query
 
         try:
@@ -216,13 +217,18 @@ async def get_job_history(
                     "marketplace": 1,
                     "is_trashed": 1,
                     "trashed_at": 1,
+                    "is_printed": 1,
+                    "printed_at": 1,
                 },
             ).sort("created_at", -1).skip(skip).limit(size)
 
-            active_count, trash_count = await asyncio.gather(active_count_task, trash_count_task)
+            active_count, trash_count, job_docs = await asyncio.wait_for(
+                asyncio.gather(active_count_task, trash_count_task, cursor.to_list(length=size)),
+                timeout=10.0,
+            )
             total = trash_count if trash else active_count
 
-            async for doc in cursor:
+            for doc in job_docs:
                 c_at = doc.get("created_at")
                 if isinstance(c_at, datetime):
                     c_at_str = c_at.isoformat()
@@ -232,6 +238,8 @@ async def get_job_history(
                     c_at_str = datetime.now(timezone.utc).isoformat()
 
                 jid = doc.get("job_id") or str(doc["_id"])
+                p_at = doc.get("printed_at")
+                p_at_str = p_at.isoformat() if isinstance(p_at, datetime) else (str(p_at) if p_at else None)
                 items.append({
                     "id": str(doc["_id"]),
                     "job_id": jid,
@@ -248,6 +256,8 @@ async def get_job_history(
                     "marketplace": doc.get("marketplace", "Meesho"),
                     "is_trashed": doc.get("is_trashed", False),
                     "trashed_at": doc.get("trashed_at"),
+                    "is_printed": doc.get("is_printed") is not False,
+                    "printed_at": p_at_str,
                 })
         except Exception as e_db:
             logger.warning("Database query in get_job_history failed: %s", str(e_db))
@@ -299,6 +309,8 @@ async def get_job_history(
                             "marketplace": rep.get("marketplace", "Meesho"),
                             "is_trashed": is_trashed,
                             "trashed_at": trashed_at,
+                            "is_printed": (jdir / "printed.txt").exists() or (rep.get("is_printed") is True) or ("is_printed" not in rep),
+                            "printed_at": (jdir / "printed.txt").read_text(encoding="utf-8").strip() if (jdir / "printed.txt").exists() else rep.get("printed_at"),
                         }
                         if is_trashed:
                             disk_trash_items.append(entry)
@@ -381,6 +393,8 @@ async def claim_history(
                 claimed_count += 1
             formatted_name = existing_job.get("formatted_filename")
             clean_mp = existing_job.get("marketplace", "Meesho")
+            is_item_trashed = bool(existing_job.get("is_trashed"))
+            is_item_printed = existing_job.get("is_printed") is not False
         elif job_dir.exists() and (job_dir / "processing_report.json").exists():
             # Job exists on disk from guest session, insert into MongoDB
             try:
@@ -400,6 +414,8 @@ async def claim_history(
             clean_mp = report_data.get("marketplace") or "Meesho"
             is_item_trashed = (job_dir / "trashed.txt").exists() or report_data.get("is_trashed") is True
             trashed_at = (job_dir / "trashed.txt").read_text(encoding="utf-8").strip() if (job_dir / "trashed.txt").exists() else report_data.get("trashed_at")
+            is_item_printed = (job_dir / "printed.txt").exists() or (report_data.get("is_printed") is True) or ("is_printed" not in report_data)
+            printed_at = (job_dir / "printed.txt").read_text(encoding="utf-8").strip() if (job_dir / "printed.txt").exists() else report_data.get("printed_at")
 
             try:
                 await db.processing_jobs.insert_one({
@@ -422,6 +438,8 @@ async def claim_history(
                     "has_ambiguity": report_data.get("has_ambiguity", False),
                     "is_trashed": is_item_trashed,
                     "trashed_at": trashed_at,
+                    "is_printed": is_item_printed,
+                    "printed_at": printed_at,
                 })
                 claimed_count += 1
             except Exception as e_ins:
@@ -438,6 +456,7 @@ async def claim_history(
                         labels=candidate_labels,
                         marketplace=clean_mp,
                         custom_pdf_name=formatted_name,
+                        is_printed=is_item_printed,
                     )
             except Exception as e_ms:
                 logger.warning("Failed to record batch labels to Master Sheet during claim for job %s: %s", job_id, str(e_ms))
@@ -481,16 +500,26 @@ async def resolve_job_ambiguity(
 
     for res in payload.resolutions:
         clean_chosen = res.chosen_sku.strip()
-        keyword_val = (res.matching_keyword or res.chosen_sku or res.raw_product_text).strip()
-        # Support multiple comma/semicolon/newline-separated keywords per SKU
-        individual_kws = [k.strip() for k in re.split(r"[,;\n\r]+", keyword_val) if k.strip()]
-        if not individual_kws:
-            individual_kws = [clean_chosen]
+        if not clean_chosen:
+            continue
+        raw_prod = (res.raw_product_text or "").strip()
+        keyword_val = (res.matching_keyword or res.chosen_sku or raw_prod).strip()
 
-        norm_raw = normalize_text(res.raw_product_text)
+        def _is_unmatched_placeholder(val: str) -> bool:
+            up = val.strip().upper()
+            return not up or up == "UNMATCHED" or up.startswith("UNMATCHED - ") or up == "UNKNOWN"
+
+        # Support multiple comma/semicolon/newline-separated keywords per SKU, ignoring dummy UNMATCHED placeholders
+        individual_kws = [
+            k.strip()
+            for k in re.split(r"[,;\n\r]+", keyword_val)
+            if k.strip() and not _is_unmatched_placeholder(k)
+        ]
+
+        norm_raw = normalize_text(raw_prod) if not _is_unmatched_placeholder(raw_prod) else ""
 
         if db is not None and user_id:
-            # 1. Save or update decision rules for each keyword
+            # 1. Save or update decision rules for real product keywords (never save UNMATCHED placeholders!)
             for single_kw in individual_kws:
                 norm_kw = normalize_text(single_kw)
                 if norm_kw:
@@ -514,7 +543,7 @@ async def resolve_job_ambiguity(
                     {
                         "$set": {
                             "user_id": user_id,
-                            "raw_product_text": res.raw_product_text.strip(),
+                            "raw_product_text": raw_prod,
                             "normalized_product_text": norm_raw,
                             "chosen_sku": clean_chosen,
                             "created_at": now,
@@ -530,22 +559,24 @@ async def resolve_job_ambiguity(
             user_clauses = _get_user_clauses(user_id, user_email)
             existing_user_sku = await db.user_skus.find_one({
                 "$or": user_clauses,
-                "sku_code": {"$regex": f"^{re.escape(clean_chosen)}$", "$options": "i"},
+                "sku_code": {"$regex": f"^\\s*{re.escape(clean_chosen)}\\s*$", "$options": "i"},
             })
             if existing_user_sku:
                 current_kws = existing_user_sku.get("keywords", [])
-                new_kws = [k for k in individual_kws if k not in current_kws]
+                current_lows = {k.strip().lower() for k in current_kws if isinstance(k, str)}
+                new_kws = [k for k in individual_kws if k.lower() not in current_lows]
                 if new_kws:
                     await db.user_skus.update_one(
                         {"_id": existing_user_sku["_id"]},
                         {"$addToSet": {"keywords": {"$each": new_kws}}},
                     )
             elif res.remember_rule:
+                seed_kws = list(dict.fromkeys([clean_chosen.upper()] + individual_kws))
                 await db.user_skus.insert_one({
                     "user_id": user_id,
                     "sku_code": clean_chosen.upper(),
                     "product_name": clean_chosen.upper(),
-                    "keywords": list(set([clean_chosen.upper()] + individual_kws)),
+                    "keywords": seed_kws,
                     "aliases": [],
                     "priority": 0,
                     "is_active": True,
@@ -568,19 +599,35 @@ async def resolve_job_ambiguity(
         except Exception as u_err:
             logger.warning("Could not pre-load user_skus for job %s: %s", job_id, str(u_err))
 
+    from app.services.sku_intelligence.engine import SKUIntelligenceEngine
+    fast_sku_engine = SKUIntelligenceEngine(user_skus=user_skus_list) if user_skus_list else None
+
     # 2. Load stored candidate labels and previous report
     with open(labels_file, "r", encoding="utf-8") as f:
         stored_candidates = json.load(f)
 
     with open(report_file, "r", encoding="utf-8") as f:
         previous_report_data = json.load(f)
-    config = ProcessingConfig.model_validate(previous_report_data.get("config", {}))
+    merged_cfg = dict(previous_report_data.get("config", {}) or {})
+    if payload.config:
+        merged_cfg.update({k: v for k, v in payload.config.items() if v is not None})
+    config = ProcessingConfig.model_validate(merged_cfg)
 
-    # 3. Apply resolved SKUs to matching candidate labels
+    # 3. Apply resolved SKUs to matching candidate labels (if resolutions provided)
+    sorted_resolutions = sorted(
+        payload.resolutions,
+        key=lambda r: (
+            len((r.matching_keyword or r.raw_product_text or "").strip()),
+            len((r.matching_keyword or r.raw_product_text or "").strip().split()),
+        ),
+        reverse=True,
+    ) if payload.resolutions else []
+
     active_labels: List[Dict] = []
     for c in stored_candidates:
         raw_sku_text = c.get("raw_sku") or ""
         raw_page_text = c.get("raw_text") or ""
+        c_order_id = (c.get("order_id") or "").strip().upper()
         norm_c_sku = normalize_text(raw_sku_text)
         norm_c_text = normalize_text(raw_page_text)
 
@@ -588,28 +635,30 @@ async def resolve_job_ambiguity(
             normalize_text(s.get("sku", "") if isinstance(s, dict) else str(s))
             for s in c.get("sku_items", [])
         ]
-        existing_main_groups = [
-            normalize_text(get_main_sku_group(s.get("sku", "") if isinstance(s, dict) else str(s)))
-            for s in c.get("sku_items", [])
-        ]
 
         matched_resolution_sku: Optional[str] = None
 
-        # Sort resolutions longest-keyword first so more specific rules (e.g. 'Rospack 80ml 0181') take priority over shorter ones ('Rospack 80ml')
-        sorted_resolutions = sorted(
-            payload.resolutions,
-            key=lambda r: (
-                len((r.matching_keyword or r.raw_product_text or "").strip()),
-                len((r.matching_keyword or r.raw_product_text or "").strip().split()),
-            ),
-            reverse=True,
-        )
-
         for res in sorted_resolutions:
             clean_chosen = res.chosen_sku.strip()
-            keyword_val = (res.matching_keyword or res.chosen_sku or res.raw_product_text).strip()
+            raw_prod_str = (res.raw_product_text or "").strip()
+            keyword_val = (res.matching_keyword or res.chosen_sku or raw_prod_str).strip()
+
+            # Support targeted per-order assignment for "UNMATCHED - <ORDER_ID>"
+            if raw_prod_str.upper().startswith("UNMATCHED - "):
+                target_ord = raw_prod_str[12:].strip().upper()
+                if target_ord and c_order_id == target_ord:
+                    matched_resolution_sku = clean_chosen
+                    break
+                continue
+            if keyword_val.upper().startswith("UNMATCHED - "):
+                target_ord = keyword_val[12:].strip().upper()
+                if target_ord and c_order_id == target_ord:
+                    matched_resolution_sku = clean_chosen
+                    break
+                continue
+
             norm_kw = normalize_text(keyword_val)
-            norm_raw_prod = normalize_text(res.raw_product_text)
+            norm_raw_prod = normalize_text(raw_prod_str)
 
             is_match = False
             # 1. Exact match on Candidate SKU (Top Priority)
@@ -653,7 +702,11 @@ async def resolve_job_ambiguity(
                 sku_items.append(ExtractedSKU(sku=str(s)))
 
         if matched_resolution_sku:
-            variant_name = c.get("raw_sku") or (sku_items[0].sku if sku_items else matched_resolution_sku)
+            raw_cur = (c.get("raw_sku") or "").strip()
+            variant_name = (
+                raw_cur if (raw_cur and raw_cur.upper() != "UNMATCHED")
+                else (sku_items[0].sku if sku_items else matched_resolution_sku)
+            )
             resolved_sku = ExtractedSKU(
                 sku=variant_name,
                 quantity=sku_items[0].quantity if sku_items else 1,
@@ -668,33 +721,34 @@ async def resolve_job_ambiguity(
         c["crop_box"] = fitz.Rect(*c["crop_box"])
         active_labels.append(c)
 
-    # Persist updated candidate labels to disk so subsequent edits stay cumulative
-    try:
-        candidate_labels_serializable = []
-        for c_lbl in active_labels:
-            crop = c_lbl["crop_box"]
-            candidate_labels_serializable.append({
-                "filename": c_lbl["filename"],
-                "pno": c_lbl["pno"],
-                "crop_box": [crop.x0, crop.y0, crop.x1, crop.y1] if hasattr(crop, "x0") else crop,
-                "courier_partner": c_lbl["courier_partner"],
-                "wbl_id": c_lbl.get("wbl_id"),
-                "order_id": c_lbl["order_id"],
-                "raw_sku": c_lbl.get("raw_sku"),
-                "sku_items": [
-                    si.model_dump() if hasattr(si, "model_dump") else si
-                    for si in c_lbl.get("sku_items", [])
-                ],
-                "is_flagged": c_lbl.get("is_flagged", False),
-                "review_reason": c_lbl.get("review_reason"),
-                "original_index": c_lbl["original_index"],
-                "raw_text": c_lbl.get("raw_text", ""),
-                "marketplace": c_lbl.get("marketplace", "Meesho"),
-            })
-        with open(labels_file, "w", encoding="utf-8") as f:
-            json.dump(candidate_labels_serializable, f, indent=2)
-    except Exception as save_err:
-        logger.warning("Could not persist updated candidate labels for job %s: %s", job_id, str(save_err))
+    # Persist updated candidate labels to disk only if resolutions changed them
+    if sorted_resolutions:
+        try:
+            candidate_labels_serializable = []
+            for c_lbl in active_labels:
+                crop = c_lbl["crop_box"]
+                candidate_labels_serializable.append({
+                    "filename": c_lbl["filename"],
+                    "pno": c_lbl["pno"],
+                    "crop_box": [crop.x0, crop.y0, crop.x1, crop.y1] if hasattr(crop, "x0") else crop,
+                    "courier_partner": c_lbl["courier_partner"],
+                    "wbl_id": c_lbl.get("wbl_id"),
+                    "order_id": c_lbl["order_id"],
+                    "raw_sku": c_lbl.get("raw_sku"),
+                    "sku_items": [
+                        si.model_dump() if hasattr(si, "model_dump") else si
+                        for si in c_lbl.get("sku_items", [])
+                    ],
+                    "is_flagged": c_lbl.get("is_flagged", False),
+                    "review_reason": c_lbl.get("review_reason"),
+                    "original_index": c_lbl["original_index"],
+                    "raw_text": c_lbl.get("raw_text", ""),
+                    "marketplace": c_lbl.get("marketplace", "Meesho"),
+                })
+            with open(labels_file, "w", encoding="utf-8") as f:
+                json.dump(candidate_labels_serializable, f)
+        except Exception as save_err:
+            logger.warning("Could not persist updated candidate labels for job %s: %s", job_id, str(save_err))
 
     # 4. Filter candidate labels based on user exclusions before sorting
     excluded_main_set = {s.strip().upper() for s in (config.excluded_main_skus or []) if s.strip()}
@@ -728,6 +782,7 @@ async def resolve_job_ambiguity(
             else:
                 main_sku = get_main_sku_group(
                     primary_sku,
+                    sku_engine=fast_sku_engine,
                     user_skus=user_skus_list,
                     smart_sku_detection=getattr(config, "smart_sku_detection", False),
                 ).strip().upper()
@@ -766,28 +821,24 @@ async def resolve_job_ambiguity(
     else:
         sorted_labels = sorted(filtered_labels, key=lambda x: x.get("original_index", 0))
 
-    # 5. Re-render 4x6 thermal PDF
+    # 5. Re-render 4x6 thermal PDF with O(1) pre-indexed source paths
     output_doc = fitz.open()
     open_docs: Dict[str, fitz.Document] = {}
+    src_disk_files = list(job_dir.glob("src_*"))
 
     try:
-        # Map source documents
-        for item in sorted_labels:
+        for idx, item in enumerate(sorted_labels):
             fname = item["filename"]
-            if fname not in open_docs:
-                src_path = None
-                # Search for buffered source file safely
+            src_doc = open_docs.get(fname)
+            if src_doc is None and fname not in open_docs:
                 clean_target = Path(fname).name.lower()
-                for f in job_dir.glob("src_*"):
-                    f_name_lower = f.name.lower()
-                    if f_name_lower.endswith(clean_target) or clean_target in f_name_lower:
-                        src_path = f
-                        break
+                src_path = next(
+                    (f for f in src_disk_files if f.name.lower().endswith(clean_target) or clean_target in f.name.lower()),
+                    None,
+                )
                 if src_path and src_path.exists():
-                    open_docs[fname] = fitz.open(str(src_path))
-
-        for item in sorted_labels:
-            src_doc = open_docs.get(item["filename"])
+                    src_doc = fitz.open(str(src_path))
+                open_docs[fname] = src_doc
             if src_doc:
                 pdf_cropper_service.place_label_on_thermal_page(
                     src_doc=src_doc,
@@ -795,16 +846,18 @@ async def resolve_job_ambiguity(
                     crop_box=item["crop_box"],
                     target_doc=output_doc,
                 )
+            item["output_page_index"] = idx + 1
 
         output_pdf_path = job_dir / "labels_thermal_4x6.pdf"
         output_doc.save(str(output_pdf_path), garbage=0, deflate=False)
     finally:
         output_doc.close()
         for doc in open_docs.values():
-            try:
-                doc.close()
-            except Exception:
-                pass
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
 
     # 6. Re-generate SKU Picklist CSV
     should_generate_picklist = (
@@ -817,32 +870,20 @@ async def resolve_job_ambiguity(
         with open(job_dir / "sku_picklist.csv", "w", encoding="utf-8") as f:
             f.write(csv_str)
 
-    # 7. Re-calculate SKU groupings
-    user_skus_list = []
-    if user_id:
-        try:
-            from app.api.v1.endpoints.skus import _get_user_clauses
-            user_email = current_user.get("email") if current_user else None
-            user_clauses = _get_user_clauses(user_id, user_email)
-            async for u_doc in db.user_skus.find({
-                "$or": user_clauses,
-                "is_active": {"$ne": False},
-            }):
-                user_skus_list.append(u_doc)
-        except Exception:
-            pass
-
+    # 7. Re-calculate SKU groupings (reuse already-loaded user_skus_list + fast precompiled SKU engine!)
     raw_label_summary_items = [
         {
             "courier": lbl.get("courier_partner") or "Unassigned",
             "order_id": lbl.get("order_id"),
             "sku_items": lbl.get("sku_items") or [],
             "raw_text": lbl.get("raw_text", ""),
+            "output_page_index": lbl.get("output_page_index"),
         }
         for lbl in active_labels
     ]
     main_skus, all_skus = picklist_generator_service.group_skus_for_inspection(
         raw_label_summary_items,
+        sku_engine=fast_sku_engine,
         user_skus=user_skus_list,
         smart_sku_detection=getattr(config, "smart_sku_detection", False),
     )
@@ -879,6 +920,27 @@ async def resolve_job_ambiguity(
         report_json=f"{api_prefix}/labels/jobs/{job_id}/download/report",
     )
 
+    # Idempotently deduct inventory for any newly mapped SKUs (1 order = 1 deduction)
+    stock_deduction_summary = None
+    if user_id and sorted_labels:
+        try:
+            import asyncio
+            from app.services.inventory.service import inventory_service
+            from app.services.pdf.waybill_extractor import detect_marketplace
+            mp_guess = detect_marketplace(sorted_labels[0].get("raw_text", ""))
+            stock_deduction_summary = await asyncio.wait_for(
+                inventory_service.deduct_stock_for_batch(
+                    user_id=user_id,
+                    job_id=job_id,
+                    labels=sorted_labels,
+                    marketplace=mp_guess,
+                    user_email=current_user.get("email") if current_user else None,
+                ),
+                timeout=1.5,
+            )
+        except Exception as e_inv:
+            logger.warning("Stock deduction warning on ambiguity resolve for job %s: %s", job_id, str(e_inv))
+
     updated_response = ProcessingJobResponse(
         job_id=job_id,
         status="completed",
@@ -902,12 +964,18 @@ async def resolve_job_ambiguity(
         all_labels_duplicate=previous_report_data.get("all_labels_duplicate", False),
         duplicate_labels=previous_report_data.get("duplicate_labels", []),
         excluded_duplicates_count=previous_report_data.get("excluded_duplicates_count", 0),
+        total_labels_detected=previous_report_data.get("total_labels_detected", len(active_labels)),
+        is_printed=bool(previous_report_data.get("is_printed", False)),
+        printed_at=previous_report_data.get("printed_at"),
+        formatted_filename=previous_report_data.get("formatted_filename"),
+        marketplace=previous_report_data.get("marketplace", "Meesho"),
+        stock_deduction_summary=stock_deduction_summary,
         downloads=downloads,
     )
 
-    # Overwrite report on disk
+    # Overwrite report on disk cleanly
     with open(report_file, "w", encoding="utf-8") as f:
-        f.write(updated_response.model_dump_json(indent=2))
+        f.write(updated_response.model_dump_json())
 
     # Update Job record in MongoDB
     if db is not None:
@@ -946,6 +1014,7 @@ async def resolve_job_ambiguity(
                     labels=sorted_labels,
                     marketplace=marketplace,
                     custom_pdf_name=custom_pdf_name,
+                    is_printed=bool(previous_report_data.get("is_printed", False)),
                 )
             )
     except Exception as m_err:
@@ -975,6 +1044,11 @@ async def clear_all_jobs(
                 {"$set": {"is_trashed": True, "trashed_at": now_str}}
             )
             cleared_count = res.modified_count
+            if hasattr(db, "label_duplicate_index"):
+                await db.label_duplicate_index.update_many(
+                    {"user_id": user_id, "is_trashed": {"$ne": True}},
+                    {"$set": {"is_trashed": True, "trashed_at": now_str}},
+                )
         except Exception as e:
             logger.warning("Failed to clear all jobs in db: %s", str(e))
 
@@ -1025,6 +1099,8 @@ async def empty_trash(
                     trashed_job_ids.append(jid)
             res = await db.processing_jobs.delete_many(filter_query)
             deleted_count = res.deleted_count
+            if hasattr(db, "label_duplicate_index") and trashed_job_ids:
+                await db.label_duplicate_index.delete_many({"job_id": {"$in": trashed_job_ids}})
         except Exception as e:
             logger.warning("Failed to empty trash in db: %s", str(e))
 
@@ -1087,6 +1163,11 @@ async def trash_job(
                 {"$or": or_conditions},
                 {"$set": update_data}
             )
+            if hasattr(db, "label_duplicate_index"):
+                await db.label_duplicate_index.update_many(
+                    {"job_id": job_id},
+                    {"$set": {"is_trashed": True, "trashed_at": now_str}},
+                )
             if res.matched_count == 0 and user_id:
                 # If job was on disk but not yet in db, insert it trashed
                 jdir = _find_job_dir(job_id)
@@ -1158,6 +1239,11 @@ async def restore_job(
                 {"$or": or_conditions},
                 {"$set": {"is_trashed": False}, "$unset": {"trashed_at": ""}}
             )
+            if hasattr(db, "label_duplicate_index"):
+                await db.label_duplicate_index.update_many(
+                    {"job_id": job_id},
+                    {"$set": {"is_trashed": False}, "$unset": {"trashed_at": ""}},
+                )
         except Exception as e:
             logger.warning("Failed to restore job %s in db: %s", job_id, str(e))
 
@@ -1207,6 +1293,8 @@ async def delete_job(
                 del_query = {"$and": [{"$or": user_clauses}, {"$or": or_conditions}]}
 
             await db.processing_jobs.delete_many(del_query)
+            if hasattr(db, "label_duplicate_index"):
+                await db.label_duplicate_index.delete_many({"job_id": job_id})
         except Exception as e_db:
             logger.warning("Database delete failed in delete_job: %s", str(e_db))
 
@@ -1254,3 +1342,92 @@ async def download_job_pdf_alias(job_id: str):
     )
 
     return {"message": f"Batch {job_id} permanently deleted successfully."}
+
+
+@router.post(
+    "/jobs/{job_id}/mark-printed",
+    summary="Mark processing job as printed",
+    description="Marks the job, its Master Sheet records, and matching Cloud Vault files as printed ONLY when the user clicks Print.",
+)
+async def mark_job_printed(
+    job_id: str,
+    current_user: Optional[dict] = Depends(get_optional_current_user),
+):
+    """Update printed status across processing_jobs, master_labels, cloud_label_queue, and disk artifacts."""
+    db = get_db()
+    user_id = str(current_user["_id"]) if current_user else None
+    now = datetime.now(timezone.utc)
+    now_str = now.isoformat()
+
+    # 1. Update processing_jobs & cloud_label_queue in database
+    if db is not None:
+        try:
+            job_filter: Dict[str, Any] = {"job_id": job_id}
+            if user_id:
+                user_clauses = _get_user_clauses(user_id)
+                job_filter = {"$and": [{"$or": user_clauses}, {"job_id": job_id}]}
+
+            job_doc = await db.processing_jobs.find_one(job_filter)
+            await db.processing_jobs.update_many(
+                job_filter,
+                {"$set": {"is_printed": True, "printed_at": now}},
+            )
+            if hasattr(db, "label_duplicate_index"):
+                dup_upd_filter = {"job_id": job_id}
+                if user_id:
+                    dup_upd_filter = {"$and": [{"$or": user_clauses}, {"job_id": job_id}]}
+                await db.label_duplicate_index.update_many(
+                    dup_upd_filter,
+                    {"$set": {"is_printed": True, "printed_at": now}},
+                )
+
+            # Update matching cloud_label_queue items if any original filenames are tracked
+            if user_id and job_doc:
+                orig_files = job_doc.get("original_filenames") or []
+                if orig_files:
+                    await db.cloud_label_queue.update_many(
+                        {
+                            "user_id": user_id,
+                            "filename": {"$in": orig_files},
+                        },
+                        {
+                            "$set": {
+                                "status": "printed",
+                                "printed_at": now,
+                                "job_id": job_id,
+                            }
+                        },
+                    )
+        except Exception as e_db:
+            logger.warning("Failed to mark job %s printed in db: %s", job_id, str(e_db))
+
+    # 2. Mark printed on disk so fallback checks & offline state agree
+    jdir = _find_job_dir(job_id)
+    if jdir and jdir.exists():
+        try:
+            (jdir / "printed.txt").write_text(now_str, encoding="utf-8")
+            rep_file = jdir / "processing_report.json"
+            if rep_file.exists():
+                rep_data = json.loads(rep_file.read_text(encoding="utf-8"))
+                rep_data["is_printed"] = True
+                rep_data["printed_at"] = now_str
+                rep_file.write_text(json.dumps(rep_data), encoding="utf-8")
+        except Exception:
+            pass
+
+    # 3. Update Master Sheet orders & appearances
+    updated_orders = 0
+    try:
+        from app.services.master_sheet.service import master_sheet_service
+        updated_orders = await master_sheet_service.mark_job_printed(user_id=user_id, job_id=job_id)
+    except Exception as e_ms:
+        logger.warning("Failed to mark Master Sheet printed for job %s: %s", job_id, str(e_ms))
+
+    logger.info("Marked job %s as printed (user: %s, orders updated: %d)", job_id, user_id or "guest", updated_orders)
+    return {
+        "success": True,
+        "job_id": job_id,
+        "is_printed": True,
+        "printed_at": now_str,
+        "updated_orders": updated_orders,
+    }

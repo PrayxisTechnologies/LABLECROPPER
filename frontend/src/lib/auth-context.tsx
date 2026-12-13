@@ -39,16 +39,30 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   const [user, setUser] = useState<User | null>(null);
   const [loading, setLoading] = useState<boolean>(true);
 
-  const claimAndSyncHistory = async () => {
+  const claimAndSyncHistory = async (userId?: string) => {
     try {
       const localItems = getLocalProcessingHistory();
       const jobIds = localItems.map((i) => i.job_id).filter(Boolean);
-      if (jobIds.length > 0) {
-        await apiClaimLocalHistory(jobIds);
+      const claimKey = userId ? `labelflow_claimed_${userId}` : null;
+      let alreadyClaimed: Set<string> = new Set();
+      if (claimKey && typeof window !== "undefined") {
+        try {
+          alreadyClaimed = new Set(JSON.parse(sessionStorage.getItem(claimKey) || "[]"));
+        } catch {}
       }
-      const historyRes = await apiGetJobHistory(1, 20);
-      if (historyRes && Array.isArray(historyRes.items)) {
-        syncServerJobsToLocalHistory(historyRes.items);
+      const unclaimedIds = jobIds.filter((id) => !alreadyClaimed.has(id));
+      if (unclaimedIds.length > 0) {
+        await apiClaimLocalHistory(unclaimedIds);
+        if (claimKey && typeof window !== "undefined") {
+          try {
+            const merged = Array.from(new Set([...Array.from(alreadyClaimed), ...unclaimedIds]));
+            sessionStorage.setItem(claimKey, JSON.stringify(merged));
+          } catch {}
+        }
+        const historyRes = await apiGetJobHistory(1, 20);
+        if (historyRes && Array.isArray(historyRes.items)) {
+          syncServerJobsToLocalHistory(historyRes.items);
+        }
       }
     } catch {
       // Non-blocking background sync
@@ -60,7 +74,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
       const currentUser = await apiGetMe();
       if (currentUser) {
         setUser(currentUser);
-        claimAndSyncHistory();
+        claimAndSyncHistory(currentUser.id);
       } else if (!getStoredToken()) {
         setUser(null);
       }
@@ -74,10 +88,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({
   useEffect(() => {
     const token = getStoredToken();
     const cached = getStoredUser();
-    if (cached) {
+    if (token && cached) {
+      // Render dashboard immediately from cached profile while validating token cleanly in background
       setUser(cached);
-    }
-    if (token) {
+      setLoading(false);
+      refreshUser();
+    } else if (token) {
       refreshUser();
     } else {
       setLoading(false);

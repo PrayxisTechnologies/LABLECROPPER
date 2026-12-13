@@ -3,7 +3,7 @@
 from datetime import datetime, timezone
 from fastapi import APIRouter
 from app.core.config import get_settings
-from app.db.mongodb import is_db_connected
+from app.db.mongodb import get_db_error, is_db_connected, reconnect_db
 from app.schemas.health import HealthResponse, ServiceCapabilities
 
 router = APIRouter()
@@ -27,6 +27,8 @@ async def check_health() -> HealthResponse:
         environment=settings.ENVIRONMENT,
         timestamp=datetime.now(timezone.utc),
         database_connected=db_ok,
+        database_mode="mongodb_atlas" if db_ok else "local_fallback",
+        database_error=get_db_error(),
         capabilities=ServiceCapabilities(
             pdf_validation=True,
             cropping_engine="active",
@@ -37,3 +39,18 @@ async def check_health() -> HealthResponse:
             sku_intelligence="active",
         ),
     )
+
+
+@router.post(
+    "/health/reconnect-db",
+    summary="Retry MongoDB Atlas Connection",
+    description="Attempts to reconnect from local fallback mode to MongoDB Atlas.",
+)
+async def trigger_db_reconnect():
+    """Retry MongoDB Atlas handshake on demand."""
+    db_ok = await reconnect_db()
+    return {
+        "database_connected": db_ok,
+        "database_mode": "mongodb_atlas" if db_ok else "local_fallback",
+        "database_error": get_db_error(),
+    }

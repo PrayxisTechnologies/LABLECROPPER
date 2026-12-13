@@ -1,0 +1,36 @@
+keyword,category,intent,market,relevance,competition_observed,priority,recommended_url,content_type,notes
+shipping label cropper,Primary,Transactional,India + Global,High,High (ecropper / elabelcropper / pdfcropper),P0,/,Homepage Optimization,Core broad tool keyword; volume not fabricated (unmeasured)
+label cropper online,Primary,Transactional,India + Global,High,High,P0,/,Homepage Optimization,Primary tool discovery phrase
+free label cropper,Primary,Transactional,India + Global,High,High,P0,/,Homepage Optimization,Zero-cost positioning vs paid SaaS
+pdf label cropper,Primary,Transactional,India + Global,High,Medium-High,P0,/,Homepage Optimization,Broad PDF manifest cropping intent
+bulk label cropper,Secondary,Transactional,India + Global,High,Medium,P0,/,Homepage Optimization,Supports 500-file / 1000-label batches
+shipping label cropping software,Commercial,Commercial,India + Global,High,Medium,P1,/features,Existing Page Optimization,SaaS & warehouse software buyers
+shipping label processing tool,Commercial,Commercial,India + Global,High,Medium,P1,/features,Existing Page Optimization,Enterprise / multi-marketplace workflow
+automatic label cropper,Secondary,Transactional,India + Global,High,Medium,P0,/,Homepage Optimization,1-click border detection value prop
+thermal label generator,Feature,Transactional,India + Global,High,High,P0,/4x6-thermal-label-generator,New Feature Landing Page,288x432 pt 4x6 direct thermal vector output
+4x6 label generator,Feature,Transactional,India + Global,High,High,P0,/4x6-thermal-label-generator,New Feature Landing Page,100x150mm direct thermal roll format
+shipping label pdf converter,Secondary,Transactional,India + Global,High,Medium,P1,/4x6-thermal-label-generator,New Feature Landing Page,A4 PDF to 4x6 thermal PDF conversion
+sku wise label sorting,Feature,Transactional,India,High,Low-Medium,P0,/sku-courier-label-sorter,New Feature Landing Page,Key differentiator vs basic croppers
+courier wise label sorting,Feature,Transactional,India,High,Low-Medium,P0,/sku-courier-label-sorter,New Feature Landing Page,Groups Valmo / Shadowfax / Ekart / Delhivery
+bulk pdf processing,Feature,Commercial,India + Global,High,Medium,P1,/features,Existing Page Optimization,Multi-worker fast PDF batch engine
+warehouse picklist generator,Feature,Transactional,India + Global,High,Low,P0,/warehouse-picklist-generator,New Feature Landing Page,CSV picklist + SKU consolidation (previously linked to gated dashboard)
+e-commerce shipping label software,Commercial,Commercial,India + Global,High,Medium-High,P1,/features,Existing Page Optimization,Category authority landing page
+marketplace shipping label tools,Commercial,Commercial,India,High,Medium,P1,/,Homepage Optimization,Multi-marketplace support positioning
+meesho label cropper,Marketplace,Transactional,India,Critical,High (ecropper / meeship / ecomsarthi),P0,/meesho-label-cropper,Existing Page Optimization,Top priority money page; exact URL slug match
+meesho shipping label crop 4x6,Marketplace,Transactional,India,Critical,High,P0,/meesho-label-cropper,Existing Page Optimization,High-intent thermal size modifier
+crop meesho label online free,Marketplace,Transactional,India,Critical,High,P0,/meesho-label-cropper,Existing Page Optimization,Free online conversion modifier
+meesho label crop kaise kare,Long-Tail (Hinglish),Informational / Tool,India,High,Low-Medium (fastlabelcrop / gstwali),P0,/blogs/how-to-crop-meesho-shipping-labels-4x6-thermal-printer,Blog Article Optimization,Observed active Hindi/Hinglish seller queries in SERP
+valmo courier label sorter,Long-Tail,Transactional,India,High,Low,P0,/meesho-label-cropper,Existing Page Optimization,Meesho in-house Valmo sorting gap
+flipkart label cropper,Marketplace,Transactional,India,Critical,High (ecropper / toollab / labelsathi),P0,/flipkart-label-cropper,Existing Page Optimization,Top priority Flipkart money page
+ekart label cropper,Marketplace,Transactional,India,High,Medium,P0,/flipkart-label-cropper,Existing Page Optimization,Ekart Logistics / Shopsy hub labels
+crop flipkart shipping label 4x6,Marketplace,Transactional,India,High,Medium,P0,/flipkart-label-cropper,Existing Page Optimization,Thermal printer sizing modifier
+snapdeal label cropper,Marketplace,Transactional,India,High,Medium (sellerio / labelinvoice),P0,/snapdeal-label-cropper,Existing Page Optimization,Side-by-side packslip vs GST invoice isolation
+snapdeal shipping label 4x6,Marketplace,Transactional,India,High,Medium,P0,/snapdeal-label-cropper,Existing Page Optimization,Snapdeal thermal conversion query
+remove tax invoice from shipping label,Problem-Solving,Transactional / How-To,India,High,Medium,P0,/remove-tax-invoice-from-shipping-label,New Feature Landing Page,Captures cross-marketplace invoice stripping demand
+how to print shipping labels without tax invoice,Question-Based,Informational,India,High,Low-Medium,P1,/blogs/how-to-print-shipping-labels-without-tax-invoices,Blog Article Optimization,Captures GST/privacy & paper saving queries
+meesho barcode not scanning thermal printer,Problem-Solving,Informational,India,High,Low,P1,/blogs/thermal-barcode-blurry-dpi-fix-meesho-flipkart,New Blog Article,Vector PyMuPDF 300+ DPI vs 72 DPI raster screenshots
+best thermal printer for meesho flipkart india,Informational / Commercial,Informational,India,Medium,Medium-High,P1,/blogs/best-thermal-printers-for-ecommerce-sellers-in-india,Blog Article Optimization,TVS LP 46 / TSC TE244 / Xprinter XP-420B guide
+meesho thermal printer 4x6 print settings,Question-Based,Informational,India,High,Low-Medium,P1,/blogs/meesho-label-cropper-online-free-tool-guide-2026,Blog Article Optimization,100% scale / none margins / darkness 10-12 tutorial
+valmo vs shadowfax courier dispatch workflow,Emerging,Informational,India,High,Low,P1,/blogs/how-sku-courier-sorting-saves-time-in-warehouse,Blog Article Optimization,Warehouse bag handover efficiency cluster
+amazon easy ship label cropper 4x6,Emerging,Informational / Future,India,Medium,High,P2,/amazon,Upcoming Page (noindex until live),Keep noindex until cropping engine ships to protect crawl quality
+myntra shipping label cropper,Emerging,Informational / Future,India,Medium,Medium,P2,/myntra,Upcoming Page (noindex until live),Keep noindex until cropping engine ships

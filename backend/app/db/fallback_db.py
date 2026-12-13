@@ -79,11 +79,11 @@ def matches_query(doc: dict, query: dict) -> bool:
                     if not compiled.search(str(doc_val or "")):
                         return False
             elif "$in" in v:
-                allowed = [str(x) for x in v["$in"]]
+                allowed = {str(x) for x in v["$in"]}
                 if str(doc_val) not in allowed:
                     return False
             elif "$nin" in v:
-                forbidden = [str(x) for x in v["$nin"]]
+                forbidden = {str(x) for x in v["$nin"]}
                 if str(doc_val) in forbidden:
                     return False
             elif "$ne" in v:
@@ -398,20 +398,19 @@ class InMemoryCollection:
         inserted_count = 0
         for req in requests:
             try:
-                # Handle pymongo.InsertOne or dict
-                if hasattr(req, "_doc"):
-                    await self.insert_one(req._doc)
-                    inserted_count += 1
-                elif isinstance(req, dict) and "insert" in req:
-                    await self.insert_one(req["insert"])
-                    inserted_count += 1
-                # Handle pymongo.UpdateOne
-                elif hasattr(req, "_filter") and hasattr(req, "_doc"):
+                # Check UpdateOne (_filter + _doc) BEFORE InsertOne (_doc only)
+                if hasattr(req, "_filter") and hasattr(req, "_doc"):
                     res = await self.update_one(req._filter, req._doc, upsert=getattr(req, "_upsert", False))
                     modified_count += res.modified_count
                 elif isinstance(req, dict) and "filter" in req and "update" in req:
                     res = await self.update_one(req["filter"], req["update"], upsert=req.get("upsert", False))
                     modified_count += res.modified_count
+                elif hasattr(req, "_doc"):
+                    await self.insert_one(req._doc)
+                    inserted_count += 1
+                elif isinstance(req, dict) and "insert" in req:
+                    await self.insert_one(req["insert"])
+                    inserted_count += 1
             except Exception:
                 pass
         return UpdateResult(matched_count=modified_count, modified_count=modified_count)

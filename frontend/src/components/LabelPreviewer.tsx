@@ -3,21 +3,53 @@
 import React, { useEffect, useRef, useState, useCallback } from "react";
 import { ProcessingJobResponse } from "@/lib/types";
 import { getAbsoluteDownloadUrl, getViewPdfUrl } from "@/lib/api";
+import { apiMarkJobPrinted } from "@/lib/api-auth";
+import { markLocalJobPrinted } from "@/lib/localHistory";
+import { trackSeoEvent } from "@/lib/analytics";
+
+export interface PreviewFocusInfo {
+  label: string;
+  page: number;
+  index: number;
+  total: number;
+}
 
 interface LabelPreviewerProps {
   result: ProcessingJobResponse;
   onReset: () => void;
+  onPrintTriggered?: (jobId: string) => void;
+  focusPage?: number;
+  focusNonce?: number;
+  focusInfo?: PreviewFocusInfo | null;
+  onPrevFocusPage?: () => void;
+  onNextFocusPage?: () => void;
+  onClearFocus?: () => void;
 }
 
 export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
   result,
   onReset,
+  onPrintTriggered,
+  focusPage = 1,
+  focusNonce = 0,
+  focusInfo = null,
+  onPrevFocusPage,
+  onNextFocusPage,
+  onClearFocus,
 }) => {
   const [isFullscreen, setIsFullscreen] = useState<boolean>(false);
   const [showInsightsDrawer, setShowInsightsDrawer] = useState<boolean>(false);
+  const [isPrinted, setIsPrinted] = useState<boolean>(Boolean(result.is_printed));
+  const [isPreparingPrint, setIsPreparingPrint] = useState<boolean>(false);
+  const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
   const iframeRef = useRef<HTMLIFrameElement>(null);
+  const printIframeRef = useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const [fitZoom, setFitZoom] = useState<number>(70);
+
+  useEffect(() => {
+    setIsPrinted(Boolean(result.is_printed));
+  }, [result.job_id, result.is_printed]);
 
   // Dynamic Auto-Fit calculation: ensures 4x6 thermal labels fit container width with 0 horizontal scroll
   useEffect(() => {
@@ -52,26 +84,122 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
     ? getAbsoluteDownloadUrl(result.downloads.picklist_csv)
     : null;
 
-  // Print handler targeting the embedded PDF iframe
-  const handlePrint = useCallback(() => {
-    if (iframeRef.current && iframeRef.current.contentWindow) {
+  // Pre-load same-origin Blob URL so Chrome Print Dialog opens directly on the same page (no new tab!)
+  useEffect(() => {
+    let active = true;
+    let createdUrl: string | null = null;
+    setPdfBlobUrl(null);
+
+    const cacheBustUrl = `${viewPdfUrl}${viewPdfUrl.includes("?") ? "&" : "?"}t=${Date.now()}`;
+    fetch(cacheBustUrl, { credentials: "include" })
+      .then((res) => {
+        if (!res.ok) throw new Error("Failed to fetch PDF for print preview");
+        return res.blob();
+      })
+      .then((blob) => {
+        if (!active) return;
+        createdUrl = URL.createObjectURL(blob);
+        setPdfBlobUrl(createdUrl);
+      })
+      .catch(() => {
+        // Keep remote viewPdfUrl in preview iframe if blob fetch failed
+      });
+
+    return () => {
+      active = false;
+      if (createdUrl) {
+        URL.revokeObjectURL(createdUrl);
+      }
+    };
+  }, [viewPdfUrl, totalPages]);
+
+  const triggerSameOriginIframePrint = useCallback((blobUrl: string) => {
+    const pFrame = printIframeRef.current;
+    if (pFrame) {
+      pFrame.onload = () => {
+        setTimeout(() => {
+          try {
+            pFrame.contentWindow?.focus();
+            pFrame.contentWindow?.print();
+          } finally {
+            setIsPreparingPrint(false);
+          }
+        }, 120);
+      };
+      if (pFrame.src === blobUrl && pFrame.contentWindow) {
+        try {
+          pFrame.contentWindow.focus();
+          pFrame.contentWindow.print();
+          setIsPreparingPrint(false);
+          return;
+        } catch {
+          // re-assign src below
+        }
+      }
+      pFrame.src = blobUrl;
+      return;
+    }
+
+    // Fallback: try main preview iframe if same-origin
+    if (iframeRef.current?.contentWindow) {
       try {
         iframeRef.current.contentWindow.focus();
         iframeRef.current.contentWindow.print();
-        return;
-      } catch {
-        // Fallback to direct print window
+      } finally {
+        setIsPreparingPrint(false);
       }
     }
-    const printWindow = window.open(viewPdfUrl, "_blank");
-    if (printWindow) {
-      printWindow.focus();
-      printWindow.print();
+  }, []);
+
+  // Direct Print handler: opens browser's native Print Dialog on same page (never opens new tab)
+  const handlePrint = useCallback(async () => {
+    setIsPrinted(true);
+    markLocalJobPrinted(result.job_id);
+    apiMarkJobPrinted(result.job_id).catch(() => {});
+    trackSeoEvent("label_print", {
+      marketplace: result.marketplace || "Meesho",
+      label_count: result.total_labels_generated,
+    });
+    onPrintTriggered?.(result.job_id);
+
+    // 1. Fast path: same-origin preview iframe already loaded with Blob URL
+    if (pdfBlobUrl) {
+      if (iframeRef.current?.contentWindow) {
+        try {
+          iframeRef.current.contentWindow.focus();
+          iframeRef.current.contentWindow.print();
+          return;
+        } catch {
+          // Fall through to dedicated hidden same-origin print iframe
+        }
+      }
+      setIsPreparingPrint(true);
+      triggerSameOriginIframePrint(pdfBlobUrl);
+      return;
     }
-  }, [viewPdfUrl]);
+
+    // 2. Fetch Blob URL on demand and print inside hidden same-origin iframe
+    setIsPreparingPrint(true);
+    try {
+      const res = await fetch(`${viewPdfUrl}${viewPdfUrl.includes("?") ? "&" : "?"}t=${Date.now()}`, {
+        credentials: "include",
+      });
+      if (!res.ok) throw new Error("Print fetch failed");
+      const blob = await res.blob();
+      const blobUrl = URL.createObjectURL(blob);
+      setPdfBlobUrl(blobUrl);
+      triggerSameOriginIframePrint(blobUrl);
+    } catch {
+      setIsPreparingPrint(false);
+    }
+  }, [viewPdfUrl, pdfBlobUrl, result.job_id, result.marketplace, result.total_labels_generated, onPrintTriggered, triggerSameOriginIframePrint]);
 
   // Direct download trigger
   const handleDownload = useCallback(() => {
+    trackSeoEvent("pdf_download", {
+      marketplace: result.marketplace || "Meesho",
+      label_count: result.total_labels_generated,
+    });
     const a = document.createElement("a");
     a.href = downloadPdfUrl;
     const downloadFilename =
@@ -80,7 +208,7 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
     document.body.appendChild(a);
     a.click();
     document.body.removeChild(a);
-  }, [downloadPdfUrl, result.formatted_filename, result.job_id]);
+  }, [downloadPdfUrl, result.formatted_filename, result.job_id, result.marketplace, result.total_labels_generated]);
 
   // Keyboard shortcut listener (Ctrl+P, Ctrl+S, Esc, F)
   useEffect(() => {
@@ -129,11 +257,23 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
     >
       {/* Top Header Bar */}
       <div className="flex items-center justify-between px-3.5 sm:px-5 py-2.5 bg-slate-50/95 dark:bg-[#0D1526]/90 border-b border-slate-200 dark:border-slate-800/80 backdrop-blur-sm flex-shrink-0">
-        {/* Left: Clean Title */}
-        <div className="flex items-center space-x-2.5 min-w-0">
-          <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white tracking-tight">
+        {/* Left: Clean Title + Page Count + Print Status Badge */}
+        <div className="flex items-center space-x-2 min-w-0">
+          <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white tracking-tight truncate">
             Document Preview
           </h2>
+          <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 shrink-0">
+            {totalPages} {totalPages === 1 ? "Page" : "Pages"}
+          </span>
+          {isPrinted ? (
+            <span className="inline-flex items-center space-x-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-500/30 shrink-0">
+              <span>✓ Printed</span>
+            </span>
+          ) : (
+            <span className="hidden md:inline-flex items-center text-[10px] font-semibold px-2 py-0.5 rounded-full bg-slate-100 dark:bg-slate-800/70 text-slate-500 dark:text-slate-400 border border-slate-200 dark:border-slate-700/60 shrink-0">
+              Not Printed
+            </span>
+          )}
         </div>
 
         {/* Right: Actions Toolbar */}
@@ -160,15 +300,20 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
           <button
             type="button"
             onClick={handlePrint}
-            className="px-3 sm:px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-violet-700 hover:from-violet-500 hover:to-indigo-500 text-white text-xs font-bold flex items-center space-x-1.5 transition-all shadow-md shadow-violet-950/40 active:scale-95"
+            disabled={isPreparingPrint}
+            className="px-3 sm:px-3.5 py-1.5 rounded-lg bg-gradient-to-r from-violet-600 via-indigo-600 to-violet-700 hover:from-violet-500 hover:to-indigo-500 text-white text-xs font-bold flex items-center space-x-1.5 transition-all shadow-md shadow-violet-950/40 active:scale-95 disabled:opacity-60 cursor-pointer"
             title="Print 4x6 Thermal Labels (Ctrl+P)"
           >
-            <svg className="w-3.5 h-3.5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
-              <polyline points="6 9 6 2 18 2 18 9" />
-              <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
-              <rect x="6" y="14" width="12" height="8" />
-            </svg>
-            <span>Print</span>
+            {isPreparingPrint ? (
+              <div className="w-3.5 h-3.5 border-2 border-white border-t-transparent rounded-full animate-spin" />
+            ) : (
+              <svg className="w-3.5 h-3.5 text-white" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2.5">
+                <polyline points="6 9 6 2 18 2 18 9" />
+                <path d="M6 18H4a2 2 0 0 1-2-2v-5a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v5a2 2 0 0 1-2 2h-2" />
+                <rect x="6" y="14" width="12" height="8" />
+              </svg>
+            )}
+            <span>{isPreparingPrint ? "Opening Print..." : "Print"}</span>
             <span className="hidden sm:inline text-[9px] text-violet-200 font-mono px-1 py-0.2 rounded bg-violet-900/60 border border-violet-400/30">
               ^P
             </span>
@@ -226,15 +371,82 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
       {/* Main Viewing Workspace */}
       <div
         ref={containerRef}
-        className="relative flex-1 w-full bg-slate-100 dark:bg-[#050811] overflow-hidden flex"
+        className="relative flex-1 w-full bg-slate-100 dark:bg-[#050811] overflow-hidden flex flex-col"
       >
-        {/* The Native / Embedded PDF Viewer with Chrome Default Toolbar (Fit to width, page counter, zoom, and fit button) */}
+        {focusInfo && (
+          <div className="flex items-center justify-between px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/70 border-b border-indigo-200 dark:border-indigo-700/60 text-xs shrink-0">
+            <div className="flex items-center space-x-2 min-w-0">
+              <span className="text-indigo-600 dark:text-indigo-300 font-bold shrink-0">📍 Focused Label:</span>
+              <span className="font-mono font-bold text-slate-900 dark:text-white truncate">{focusInfo.label}</span>
+              <span className="px-2 py-0.5 rounded bg-indigo-600 text-white font-mono text-[10px] font-bold shrink-0">
+                Page {focusInfo.page}
+              </span>
+              {focusInfo.total > 1 && (
+                <span className="text-[11px] text-slate-600 dark:text-slate-300 font-mono shrink-0">
+                  ({focusInfo.index + 1} / {focusInfo.total})
+                </span>
+              )}
+            </div>
+            <div className="flex items-center space-x-1 shrink-0">
+              {focusInfo.total > 1 && onPrevFocusPage && (
+                <button
+                  type="button"
+                  onClick={onPrevFocusPage}
+                  className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 font-bold cursor-pointer"
+                  title="Previous matching label in PDF"
+                >
+                  ‹ Prev
+                </button>
+              )}
+              {focusInfo.total > 1 && onNextFocusPage && (
+                <button
+                  type="button"
+                  onClick={onNextFocusPage}
+                  className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-indigo-300 dark:border-indigo-700 text-indigo-700 dark:text-indigo-200 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 font-bold cursor-pointer"
+                  title="Next matching label in PDF"
+                >
+                  Next ›
+                </button>
+              )}
+              {onClearFocus && (
+                <button
+                  type="button"
+                  onClick={onClearFocus}
+                  className="px-1.5 py-0.5 rounded text-slate-500 hover:text-rose-600 dark:text-slate-400 dark:hover:text-rose-300 font-bold cursor-pointer"
+                  title="Clear focus banner"
+                >
+                  ✕
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* Embedded PDF Viewer using same-origin Blob URL when ready so Ctrl+P / Print opens Print Dialog cleanly */}
         <iframe
+          key={`preview-pdf-${pdfBlobUrl ? "blob" : "url"}-${focusNonce}`}
           ref={iframeRef}
           id="preview-pdf-frame"
-          src={`${viewPdfUrl}#toolbar=1&navpanes=0&view=FitH&zoom=${fitZoom}`}
-          className="w-full h-full border-0 bg-slate-50 dark:bg-[#0e1320]"
+          src={`${pdfBlobUrl || viewPdfUrl}#page=${Math.max(1, focusPage)}&toolbar=0&navpanes=0&view=FitH&zoom=${fitZoom}`}
+          className="w-full flex-1 border-0 bg-slate-50 dark:bg-[#0e1320]"
           title={`${result.marketplace || "Shipping"} 4x6 Thermal Labels Preview`}
+        />
+        {/* Hidden 1x1 same-origin print frame fallback for instant native Print Dialog */}
+        <iframe
+          ref={printIframeRef}
+          aria-hidden="true"
+          tabIndex={-1}
+          style={{
+            position: "fixed",
+            right: 0,
+            bottom: 0,
+            width: "1px",
+            height: "1px",
+            opacity: 0,
+            pointerEvents: "none",
+            border: 0,
+          }}
+          title="Hidden Thermal Print Frame"
         />
 
         {/* Collapsible Details Drawer */}

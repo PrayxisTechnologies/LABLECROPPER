@@ -1,5 +1,6 @@
 """Courier partner detection and deterministic batch sorting service."""
 
+import functools
 import re
 from typing import Dict, List, Optional, Tuple
 
@@ -47,18 +48,35 @@ COURIER_PATTERNS = [
     ]),
 ]
 
-# Combined single regex for each provider for microsecond throughput
-FAST_COURIER_CHECKS = [
-    ("Valmo", re.compile(r"\b(VALMO\w*|VL\d{8,}|PLO\-[A-Z0-9]*|VALMO\s+LOGISTICS)\b", re.I)),
-    ("Shadowfax", re.compile(r"\b(SHADOWFAX\w*|SF\s*\d{8,14}[A-Za-z]{0,5}|SF[A-Za-z0-9]{10,18}|SFX\w*)\b", re.I)),
-    ("Xpressbees", re.compile(r"\b(XPRESS\s*BEES|XPRESSBEES|13409\d{9,}|XB)\b", re.I)),
+# Tier 1: Explicit Courier Brand Names (Highest Priority - prevents AWB/SKU/code false positives)
+EXPLICIT_COURIER_CHECKS = [
+    ("Ekart", re.compile(r"\b(E[\s\-]?KART(?:\s+LOGISTICS)?)\b", re.I)),
+    ("Valmo", re.compile(r"\bVALMO(?:\s+LOGISTICS)?\b", re.I)),
+    ("Shadowfax", re.compile(r"\bSHADOWFAX(?:\s+LOGISTICS)?\b", re.I)),
+    ("Xpressbees", re.compile(r"\b(XPRESS\s*BEES|XPRESSBEES)\b", re.I)),
     ("Delhivery", re.compile(r"\bDELHIVERY(?:\s+(?:SURFACE|EXPRESS|AIR))?\b", re.I)),
-    ("Ekart", re.compile(r"\b(EKART(?:\s+LOGISTICS)?|E\-KART)\b", re.I)),
-    ("Ecom Express", re.compile(r"\b(ECOM\s+EXPRESS|ECOM)\b", re.I)),
+    ("Ecom Express", re.compile(r"\bECOM\s+EXPRESS\b", re.I)),
     ("Blue Dart", re.compile(r"\b(BLUE\s*DART|BLUEDART)\b", re.I)),
     ("DTDC", re.compile(r"\bDTDC(?:\s+EXPRESS)?\b", re.I)),
     ("Amazon Shipping", re.compile(r"\bAMAZON\s+SHIPPING\b", re.I)),
 ]
+
+# Tier 2: Strict AWB / Tracking Prefixes (Evaluated ONLY if no explicit brand name is matched)
+AWB_COURIER_CHECKS = [
+    ("Ekart", re.compile(r"\b(FMP[PC]\s*\d{8,16}|FMP[A-Z]\d{8,16})\b", re.I)),
+    ("Valmo", re.compile(r"\b(VL\s*\d{9,18}|PLO\-[A-Z0-9]{6,16})\b", re.I)),
+    ("Shadowfax", re.compile(r"\b(SF\s*\d{8,14}\s*[A-Za-z]{0,5}|SFX\s*\d{7,14}\s*[A-Za-z]{0,5})\b", re.I)),
+    ("Xpressbees", re.compile(r"\b(13409\d{9,14}|14\d{11,15}|XB\s*\d{8,16})\b", re.I)),
+    ("Amazon Shipping", re.compile(r"\b(TBA\d{10,16}|ATS\d{8,16})\b", re.I)),
+]
+
+# Backward-compatible export
+FAST_COURIER_CHECKS = EXPLICIT_COURIER_CHECKS + AWB_COURIER_CHECKS
+
+RE_FLIPKART_CONTEXT = re.compile(
+    r"\b(ordered\s+through\s+(?:flipkart|shopsy)|e[\s\-]?kart(?:\s+logistics)?|fmp[pc]\s*\d{8,16})\b",
+    re.I,
+)
 
 
 def get_marketplace_rank(mp_name: str) -> int:
@@ -79,32 +97,66 @@ def get_marketplace_rank(mp_name: str) -> int:
     return 5
 
 
-def natural_sort_key(s: str) -> List:
-    """Natural alphanumeric sort key for letter-wise and number-wise ordering (A before B, 1 before 2)."""
-    return [int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', str(s or ""))]
+@functools.lru_cache(maxsize=2048)
+def natural_sort_key(s: str) -> Tuple:
+    """Natural alphanumeric sort key for letter-wise and number-wise ordering (cached for speed)."""
+    return tuple(int(text) if text.isdigit() else text.lower() for text in re.split(r'(\d+)', str(s or "")))
 
 
 class CourierSorterService:
     """Detects courier partners and provides deterministic batch sorting."""
 
-    def detect_courier(self, text: str, header_text: Optional[str] = None) -> Tuple[str, float]:
-        """Detect logistics provider from page text.
+    def detect_courier(
+        self,
+        text: str,
+        header_text: Optional[str] = None,
+        marketplace: Optional[str] = None,
+    ) -> Tuple[str, float]:
+        """Detect logistics provider from page text with strict Tier-1/Tier-2 hierarchy.
 
-        Returns (canonical_courier_name, confidence).
+        Tier 1 checks explicit courier brand names (e.g. 'E-Kart Logistics', 'Shadowfax', 'Valmo')
+        before Tier 2 AWB/tracking regexes, preventing random FSNs, SKUs, or hub codes (e.g. SF...)
+        on Flipkart or other marketplaces from hijacking the courier classification.
         """
         target = header_text or text
         if not target:
             return "Unassigned", 0.0
 
-        for name, regex in FAST_COURIER_CHECKS:
+        combined_sample = f"{header_text or ''}\n{text or ''}"
+        is_flipkart = (
+            (marketplace or "").strip().lower() in ("flipkart", "shopsy")
+            or bool(RE_FLIPKART_CONTEXT.search(combined_sample))
+        )
+
+        # Flipkart/Shopsy labels primarily ship via Ekart Logistics; match Ekart/FMP* first
+        if is_flipkart:
+            ekart_brand = EXPLICIT_COURIER_CHECKS[0][1]
+            ekart_awb = AWB_COURIER_CHECKS[0][1]
+            if ekart_brand.search(combined_sample) or ekart_awb.search(combined_sample):
+                return "Ekart", 0.99
+
+        # Tier 1: Explicit Courier Brand Name in header_text, then full text
+        for name, regex in EXPLICIT_COURIER_CHECKS:
             if regex.search(target):
                 return name, 0.95
 
-        # If header_text was checked and matched nothing, fallback to text
         if header_text and text and header_text != text:
-            for name, regex in FAST_COURIER_CHECKS:
+            for name, regex in EXPLICIT_COURIER_CHECKS:
                 if regex.search(text):
-                    return name, 0.85
+                    return name, 0.90
+
+        # Tier 2: Strict AWB / Tracking Number Patterns (only when no explicit courier name matched)
+        for name, regex in AWB_COURIER_CHECKS:
+            if regex.search(target):
+                return name, 0.88
+
+        if header_text and text and header_text != text:
+            for name, regex in AWB_COURIER_CHECKS:
+                if regex.search(text):
+                    return name, 0.82
+
+        if is_flipkart:
+            return "Ekart", 0.85
 
         return "Unassigned", 0.0
 

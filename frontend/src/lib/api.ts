@@ -128,14 +128,25 @@ export async function validateFilesOnBackend(
   return (await res.json()) as BackendValidationResponse;
 }
 
+export interface JobTelemetry {
+  percent: number;
+  stage: string;
+  processedPages?: number;
+  totalPages?: number;
+  elapsedSeconds?: number;
+  etaSeconds?: number | null;
+  previewReady?: boolean;
+  jobId?: string;
+}
+
 /**
- * Submit files and configuration to backend for real Phase 2 label processing.
+ * Submit files and configuration to backend background worker engine with real SSE progress updates.
  */
 export async function processLabelsOnBackend(
   files: File[],
   config: ProcessingConfig,
   marketplace?: string,
-  onProgress?: (percent: number, stage: string) => void
+  onProgress?: (percent: number, stage: string, telemetry?: JobTelemetry) => void
 ): Promise<ProcessingJobResponse> {
   const baseUrl = getApiBaseUrl();
   const formData = new FormData();
@@ -179,10 +190,10 @@ export async function processLabelsOnBackend(
     }
   } catch {}
 
-  const sendXhr = (): Promise<ProcessingJobResponse> => {
+  const queueAsyncJob = (): Promise<{ job_id: string }> => {
     return new Promise((resolve, reject) => {
       const xhr = new XMLHttpRequest();
-      xhr.open("POST", `${baseUrl}/labels/process`);
+      xhr.open("POST", `${baseUrl}/labels/process-async`);
       xhr.withCredentials = true;
 
       const headers = getRequestAuthHeaders();
@@ -190,107 +201,38 @@ export async function processLabelsOnBackend(
         xhr.setRequestHeader(key, value);
       }
 
-      let currentPct = 20;
-      let stageInterval: NodeJS.Timeout | null = null;
-
-      const clearTicker = () => {
-        if (stageInterval) {
-          clearInterval(stageInterval);
-          stageInterval = null;
-        }
-      };
-
       const fileCount = files.length;
-      const totalBytes = files.reduce((acc, f) => acc + f.size, 0);
+      onProgress?.(1, "Uploading", {
+        percent: 1,
+        stage: `Uploading ${fileCount > 1 ? `${fileCount} PDFs` : "PDF"}...`,
+      });
 
-      onProgress?.(20, `Uploading ${fileCount > 1 ? `${fileCount} PDFs` : "PDF"} to engine...`);
-
-      // 1. Real Network Upload Progress (20% -> 32%)
       xhr.upload.onprogress = (event) => {
         if (event.lengthComputable && event.total > 0) {
           const ratio = event.loaded / event.total;
-          const pct = Math.min(32, Math.max(20, Math.round(20 + ratio * 12)));
-          currentPct = pct;
+          const pct = Math.min(20, Math.max(1, Math.round(ratio * 20)));
           const loadedKb = Math.round(event.loaded / 1024);
           const totalKb = Math.round(event.total / 1024);
-          onProgress?.(
-            pct,
+          const stageLabel =
             event.loaded < event.total
-              ? `Uploading ${fileCount > 1 ? `${fileCount} PDFs` : "PDF"} (${loadedKb} KB / ${totalKb} KB)...`
-              : "Uploaded. Starting thermal page extraction..."
-          );
+              ? `Uploading (${loadedKb} KB / ${totalKb} KB)`
+              : "Validating";
+          onProgress?.(pct, stageLabel, {
+            percent: pct,
+            stage: stageLabel,
+          });
         }
       };
 
-      // 2. Slow, Steady & Continuous Progression (Starts 32% -> 98% with ZERO STOPPAGE)
-      xhr.upload.onload = () => {
-        const serverStartTime = Date.now();
-        currentPct = Math.max(currentPct, 32);
-        onProgress?.(32, `Extracting 4×6 thermal pages (${fileCount} PDF${fileCount > 1 ? "s" : ""})...`);
-
-        clearTicker();
-        let lastIncrementTime = Date.now();
-
-        stageInterval = setInterval(() => {
-          const now = Date.now();
-          const elapsedSec = (now - serverStartTime) / 1000;
-
-          // Asymptotic smooth progression curve: ~50% at 3s, ~70% at 6s, ~84% at 10s, ~92% at 14s
-          const target = Math.round(32 + 66 * (1 - Math.exp(-elapsedSec / 8.0)));
-
-          // Strict guarantee of forward momentum: never pause for more than 320ms
-          if (target > currentPct) {
-            currentPct = target;
-            lastIncrementTime = now;
-          } else if (now - lastIncrementTime >= 320 && currentPct < 98) {
-            currentPct += 1;
-            lastIncrementTime = now;
-          }
-
-          currentPct = Math.min(98, currentPct);
-
-          let stageText = `Extracting 4×6 thermal pages (${fileCount} PDF${fileCount > 1 ? "s" : ""})...`;
-          if (currentPct >= 48 && currentPct < 65) {
-            stageText = "Isolating barcodes & detecting delivery couriers...";
-          } else if (currentPct >= 65 && currentPct < 80) {
-            stageText = "Detecting SKUs & Delivery Partners (Shadowfax, Delhivery...)...";
-          } else if (currentPct >= 80 && currentPct < 92) {
-            stageText = "Grouping by Main SKU & sorting picklist...";
-          } else if (currentPct >= 92) {
-            stageText = "Assembling print-ready vector PDF...";
-          }
-
-          onProgress?.(currentPct, stageText);
-        }, 90);
-      };
-
-      // 3. Fast Swift Sweep from wherever it is to 100% as soon as server finishes
-      const animateToCompletion = (fromPct: number): Promise<void> => {
-        return new Promise((res) => {
-          let p = Math.max(fromPct, 35);
-          const finishInterval = setInterval(() => {
-            p += p < 70 ? 8 : (p < 90 ? 6 : 4);
-            if (p >= 100) {
-              clearInterval(finishInterval);
-              onProgress?.(100, "✓ Complete! Opening preview...");
-              res();
-            } else {
-              let stageText = "Assembling print-ready vector PDF...";
-              if (p >= 90) stageText = "Finalizing print-ready batch...";
-              onProgress?.(p, stageText);
-            }
-          }, 20); // 20ms per step = ~180ms smooth fluid sweep to 100%
-        });
-      };
-
-      xhr.onload = async () => {
-        clearTicker();
+      xhr.onload = () => {
         if (xhr.status >= 200 && xhr.status < 300) {
           try {
-            const data = JSON.parse(xhr.responseText) as ProcessingJobResponse;
-            // Fast sweep from current percentage (50-80%) to 100%
-            await animateToCompletion(currentPct);
-            resolve(data);
+            const meta = JSON.parse(xhr.responseText);
+            if (!meta?.job_id) {
+              reject(new Error("Background job queued without job_id."));
+              return;
+            }
+            resolve(meta);
           } catch {
             reject(new Error("Invalid JSON response received from backend server."));
           }
@@ -310,7 +252,7 @@ export async function processLabelsOnBackend(
                     : JSON.stringify(errJson.detail);
               }
             } catch {
-              // fallback
+              // ignore parse failure
             }
           }
           reject(new Error(errorDetail));
@@ -318,32 +260,149 @@ export async function processLabelsOnBackend(
       };
 
       xhr.onerror = () => {
-        clearTicker();
         reject(
           new Error("Network connection error. Please check your internet connection or backend server status.")
         );
       };
 
       xhr.ontimeout = () => {
-        clearTicker();
-        reject(new Error("Request timed out while waiting for cropper engine."));
+        reject(new Error("Request timed out while uploading files to cropper engine."));
       };
 
       xhr.send(formData);
     });
   };
 
+  let queuedMeta: { job_id: string };
   try {
-    return await sendXhr();
+    queuedMeta = await queueAsyncJob();
   } catch (err) {
     const errMessage = err instanceof Error ? err.message : String(err);
     if (errMessage.includes("502") || errMessage.includes("warming up")) {
-      onProgress?.(20, "Backend warming up. Retrying in 3 seconds...");
+      onProgress?.(5, "Backend warming up. Retrying in 3 seconds...");
       await new Promise((r) => setTimeout(r, 3200));
-      return await sendXhr();
+      queuedMeta = await queueAsyncJob();
+    } else {
+      throw err;
     }
-    throw err;
   }
+
+  const jobId = queuedMeta.job_id;
+  const authHeaders = getRequestAuthHeaders();
+
+  const fetchFinalResult = async (): Promise<ProcessingJobResponse> => {
+    const statusRes = await fetch(`${baseUrl}/labels/jobs/${jobId}/status`, {
+      method: "GET",
+      headers: authHeaders,
+      credentials: "include",
+    });
+    if (!statusRes.ok) {
+      throw new Error(`Failed to retrieve completed batch report (${statusRes.status}).`);
+    }
+    return (await statusRes.json()) as ProcessingJobResponse;
+  };
+
+  // Follow real-time SSE progress stream (with JSON progress polling fallback)
+  await new Promise<void>((resolve, reject) => {
+    let settled = false;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let es: EventSource | null = null;
+
+    const cleanup = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (es) {
+        try {
+          es.close();
+        } catch {}
+        es = null;
+      }
+    };
+
+    const handleProgressPayload = (snap: any) => {
+      if (!snap || settled) return;
+      if (snap.error) {
+        settled = true;
+        cleanup();
+        reject(new Error(String(snap.error)));
+        return;
+      }
+      const rawPct = typeof snap.percent === "number" ? snap.percent : 20;
+      const mappedPct = Math.min(100, Math.max(20, Math.round(20 + (rawPct * 0.8))));
+      const stageText = String(snap.stage || "Inspecting");
+      onProgress?.(mappedPct, stageText, {
+        percent: mappedPct,
+        stage: stageText,
+        processedPages: typeof snap.processed_pages === "number" ? snap.processed_pages : undefined,
+        totalPages: typeof snap.total_pages === "number" ? snap.total_pages : undefined,
+        elapsedSeconds: typeof snap.elapsed_seconds === "number" ? snap.elapsed_seconds : undefined,
+        etaSeconds: typeof snap.eta_seconds === "number" ? snap.eta_seconds : null,
+        previewReady: Boolean(snap.preview_ready),
+        jobId,
+      });
+
+      if (snap.result_ready || stageText === "Completed") {
+        settled = true;
+        cleanup();
+        resolve();
+      }
+    };
+
+    const startPollingFallback = () => {
+      if (pollTimer || settled) return;
+      pollTimer = setInterval(async () => {
+        if (settled) return;
+        try {
+          const pRes = await fetch(`${baseUrl}/labels/jobs/${jobId}/progress`, {
+            method: "GET",
+            headers: authHeaders,
+            credentials: "include",
+          });
+          if (pRes.ok) {
+            const snap = await pRes.json();
+            handleProgressPayload(snap);
+          }
+        } catch {
+          // transient error, keep retrying until completed/failed
+        }
+      }, 450);
+    };
+
+    if (typeof EventSource !== "undefined") {
+      try {
+        es = new EventSource(`${baseUrl}/labels/jobs/${jobId}/events`, { withCredentials: true });
+        es.onmessage = (evt) => {
+          try {
+            const snap = JSON.parse(evt.data);
+            handleProgressPayload(snap);
+          } catch {}
+        };
+        es.onerror = () => {
+          if (es) {
+            try {
+              es.close();
+            } catch {}
+            es = null;
+          }
+          startPollingFallback();
+        };
+      } catch {
+        startPollingFallback();
+      }
+    } else {
+      startPollingFallback();
+    }
+  });
+
+  onProgress?.(100, "Completed", {
+    percent: 100,
+    stage: "Completed",
+    jobId,
+  });
+
+  return await fetchFinalResult();
 }
 
 /**
