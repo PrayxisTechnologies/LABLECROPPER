@@ -190,7 +190,8 @@ EXCLUDED_SKU_WORDS: Set[str] = {
     "QUANTITY", "QTY", "PRODUCT", "PRODUCT NAME", "PRODUCTNAME", "DESCRIPTION",
     "SKU", "SKU ID", "ITEM", "ITEMS", "TOTAL", "TOTAL ITEMS", "SIZE", "FREE SIZE",
     "ONE SIZE", "COLOR", "COLOUR", "ORDER", "ORDER NO", "ORDER ID", "SUB ORDER",
-    "SUBORDER", "SUBORDER ID", "SUB ORDER NO", "REFERENCE NO", "SNAPDEAL REFERENCE NO",
+    "SUBORDER", "SUBORDER ID", "SUB ORDER NO", "SUBORDER CODE", "SUBORDERCODE",
+    "SUB ORDER CODE", "REFERENCE NO", "SNAPDEAL REFERENCE NO",
     
     # Financial & Tax terms
     "AMOUNT ALREADY PAID", "ALREADY PAID", "AMOUNT", "PAID", "TAX", "INVOICE",
@@ -251,11 +252,52 @@ def is_valid_sku_candidate(cand: str) -> bool:
     return True
 
 
-def select_snapdeal_sku_from_lines(table_lines: List[str]) -> Optional[str]:
-    """Select the genuine Seller SKU from Snapdeal PRODUCT NAME table lines.
+def extract_pipe_sku_candidate(line: str) -> Tuple[Optional[str], Optional[str]]:
+    """Extract (sku_candidate, numeric_suborder_id) from pipe-delimited rows like '77163553039 | RSPKPO10GREEN01'.
 
-    In Snapdeal labels, line 1 under PRODUCT NAME is the product title (often truncated with '..'),
-    and the 2nd line (or bottom line) is the Seller SKU (e.g. 'rospack.pck10.blue04').
+    Rejects pure numeric segments, currency amounts, truncated titles, and boilerplate/courier/header words.
+    """
+    if not line or "|" not in line:
+        return None, None
+
+    segments = [seg.strip().strip(":,-#/|.") for seg in line.split("|")]
+    suborder_num: Optional[str] = None
+    right_candidates: List[str] = []
+
+    for idx, seg in enumerate(segments):
+        if not seg:
+            continue
+        if re.fullmatch(r"\d{6,22}(?:_\d+)?", seg):
+            if suborder_num is None:
+                suborder_num = seg
+            continue
+        # Only consider segments that appear after at least one '|' separator
+        if idx > 0:
+            # Strip trailing standalone quantity token when PyMuPDF merges SKU + QTY on one line
+            cleaned_seg = re.sub(r"\s+(?!0\d)\d{1,2}\s*$", "", seg).strip()
+            if (
+                cleaned_seg
+                and re.search(r"[A-Za-z]", cleaned_seg)
+                and not re.search(
+                    r"\b(city/state|pin\b|delivery\s*address|seller\s*address|snapdeal|cash\s*to\s*be|amount\s*already|pkd\s*:)\b",
+                    cleaned_seg,
+                    re.I,
+                )
+                and is_valid_sku_candidate(cleaned_seg)
+            ):
+                right_candidates.append(cleaned_seg)
+
+    if right_candidates:
+        return right_candidates[-1], suborder_num
+    return None, suborder_num
+
+
+def select_snapdeal_sku_from_lines(table_lines: List[str]) -> Optional[str]:
+    """Select the genuine Seller SKU from Snapdeal PRODUCT NAME / SUBORDER CODE table lines.
+
+    Supports both:
+    - PRODUCT NAME cells (Line 1: product title often truncated with '..', Line 2+: Seller SKU)
+    - SUBORDER CODE cells (e.g. '77163553039 | RSPKPO10GREEN01' -> extracts 'RSPKPO10GREEN01')
     """
     clean_lines: List[str] = []
     for raw in table_lines:
@@ -263,7 +305,16 @@ def select_snapdeal_sku_from_lines(table_lines: List[str]) -> Optional[str]:
         if not ln:
             continue
         header_check = ln.strip(":,-#/|.").upper()
-        if header_check in ("QUANTITY", "QTY", "PRODUCT NAME", "PRODUCT", "PRODUCTNAME"):
+        if header_check in (
+            "QUANTITY",
+            "QTY",
+            "PRODUCT NAME",
+            "PRODUCT",
+            "PRODUCTNAME",
+            "SUBORDER CODE",
+            "SUBORDERCODE",
+            "SUB ORDER CODE",
+        ):
             continue
         if is_numeric_or_amount(ln):
             continue
@@ -273,13 +324,31 @@ def select_snapdeal_sku_from_lines(table_lines: List[str]) -> Optional[str]:
             re.I,
         ):
             continue
+
+        # Handle '<suborder_id> | <SKU>' format smartly
+        pipe_sku, _ = extract_pipe_sku_candidate(ln)
+        if pipe_sku:
+            return pipe_sku
+
+        # Strip trailing '|' if '|' wrapped before next line, or leading suborder digits if '|' was omitted
+        ln = re.sub(r"^\d{6,22}\s*\|\s*", "", ln).strip()
+        ln = re.sub(r"^\d{6,22}\s+(?=[A-Za-z])", "", ln).strip()
+        if not ln or ln == "|" or is_numeric_or_amount(ln):
+            continue
         clean_lines.append(ln)
 
     if not clean_lines:
         return None
 
     def _is_sku_like(val: str) -> bool:
-        return bool(re.search(r"[A-Za-z]", val) and re.search(r"[A-Za-z0-9]+[\.\-_][A-Za-z0-9]+", val))
+        has_delim_sku = bool(re.search(r"[A-Za-z]", val) and re.search(r"[A-Za-z0-9]+[\.\-_\/][A-Za-z0-9]+", val))
+        has_compact_alnum = bool(
+            " " not in val.strip()
+            and 4 <= len(val.strip()) <= 40
+            and re.search(r"[A-Za-z]", val)
+            and re.search(r"\d", val)
+        )
+        return has_delim_sku or has_compact_alnum
 
     # Prioritize line 2 onwards (since line 1 is always Product Title in Snapdeal PRODUCT NAME cell)
     if len(clean_lines) >= 2:
@@ -385,7 +454,7 @@ class PicklistGeneratorService:
         # 1. Line-by-line inspection (most accurate when newlines exist)
         lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
         is_snapdeal_text = bool(
-            re.search(r"\bPRODUCT\s*NAME\b", text, re.I)
+            re.search(r"\b(?:PRODUCT\s*NAME|PRODUCTNAME|SUB\s*ORDER\s*CODE|SUBORDERCODE)\b", text, re.I)
             and re.search(
                 r"\b(snapdeal|slp\d{8,16}|amount\s*already\s*paid|cash\s*to\s*be\s*collected)\b",
                 text,
@@ -394,8 +463,8 @@ class PicklistGeneratorService:
         )
 
         for idx, line in enumerate(lines):
-            # Case B3: Snapdeal table header (PRODUCT NAME ... QUANTITY)
-            if re.search(r"\bPRODUCT\s*NAME\b|\bPRODUCTNAME\b", line, re.I):
+            # Case B3: Snapdeal table header (PRODUCT NAME / SUBORDER CODE ... QUANTITY)
+            if re.search(r"\b(?:PRODUCT\s*NAME|PRODUCTNAME|SUB\s*ORDER\s*CODE|SUBORDERCODE)\b", line, re.I):
                 row_offset = 1
                 table_lines: List[str] = []
                 detected_qty = quantity
@@ -412,7 +481,16 @@ class PicklistGeneratorService:
 
                     # Header words repeat (e.g. QUANTITY) -> skip
                     clean_header_check = item_line.strip(":,-#/|.").upper()
-                    if clean_header_check in ("QUANTITY", "QTY", "PRODUCT NAME", "PRODUCT", "PRODUCTNAME"):
+                    if clean_header_check in (
+                        "QUANTITY",
+                        "QTY",
+                        "PRODUCT NAME",
+                        "PRODUCT",
+                        "PRODUCTNAME",
+                        "SUBORDER CODE",
+                        "SUBORDERCODE",
+                        "SUB ORDER CODE",
+                    ):
                         row_offset += 1
                         continue
 
@@ -441,6 +519,13 @@ class PicklistGeneratorService:
                         table_lines.append(item_line)
 
                     row_offset += 1
+
+                if not order_id:
+                    for t_ln in table_lines:
+                        _, sub_ord = extract_pipe_sku_candidate(t_ln)
+                        if sub_ord and (not known_wbl_id or sub_ord != known_wbl_id):
+                            order_id = sub_ord
+                            break
 
                 chosen_sku = select_snapdeal_sku_from_lines(table_lines)
                 if chosen_sku and is_valid_sku_candidate(chosen_sku):
@@ -627,6 +712,25 @@ class PicklistGeneratorService:
             for pattern in COMPILED_SKU_PATTERNS:
                 for match in pattern.finditer(text):
                     add_candidate(match.group(1))
+
+        # 5. Smart pipe-delimited suborder SKU fallback (e.g. "77163553039 | RSPKPO10GREEN01")
+        if not extracted_items:
+            in_address_block = False
+            for ln in lines:
+                ln_low = ln.lower()
+                if any(hdr in ln_low for hdr in ("delivery address", "customer address", "seller address", "ship to", "deliver to")):
+                    in_address_block = True
+                    continue
+                if any(hdr in ln_low for hdr in ("suborder code", "product name", "sku", "description", "quantity")):
+                    in_address_block = False
+                if in_address_block:
+                    continue
+                pipe_sku, sub_ord = extract_pipe_sku_candidate(ln)
+                if sub_ord and not order_id and (not known_wbl_id or sub_ord != known_wbl_id):
+                    order_id = sub_ord
+                if pipe_sku:
+                    add_candidate(pipe_sku, quantity)
+                    break
 
         # Fallback for order ID extraction: find all 15-22 digit candidates, prioritizing non-waybill numbers
         if not order_id:

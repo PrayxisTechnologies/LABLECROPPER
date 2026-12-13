@@ -1063,11 +1063,11 @@ class PDFPageInspector:
     def extract_snapdeal_product_details(
         self, page: fitz.Page, clip_rect: fitz.Rect
     ) -> Tuple[Optional[str], int]:
-        """Geometrically extract the Snapdeal Seller SKU (line 2 under PRODUCT NAME) and quantity.
+        """Geometrically extract the Snapdeal Seller SKU (from PRODUCT NAME or SUBORDER CODE cell) and quantity.
 
-        Strictly isolates the PRODUCT NAME table cell above CASH TO BE COLLECTED / AMOUNT ALREADY PAID
-        and strictly left of the QUANTITY column, preventing COD amounts (e.g. 229.0) or PDF stream
-        reordering from corrupting SKU extraction.
+        Strictly isolates the PRODUCT NAME / SUBORDER CODE table cell above CASH TO BE COLLECTED /
+        AMOUNT ALREADY PAID / SELLER ADDRESS and strictly left of the QUANTITY column, preventing COD amounts
+        (e.g. 229.0) or PDF stream reordering from corrupting SKU extraction.
         """
         from app.services.picklist.generator import select_snapdeal_sku_from_lines
 
@@ -1078,7 +1078,13 @@ class PDFPageInspector:
             min(page.rect.height, clip_rect.y1 + 5.0),
         )
 
-        pn_hits = page.search_for("PRODUCT NAME", clip=search_clip) or page.search_for("PRODUCTNAME", clip=search_clip)
+        pn_hits = (
+            page.search_for("PRODUCT NAME", clip=search_clip)
+            or page.search_for("PRODUCTNAME", clip=search_clip)
+            or page.search_for("SUBORDER CODE", clip=search_clip)
+            or page.search_for("SUBORDERCODE", clip=search_clip)
+            or page.search_for("SUB ORDER CODE", clip=search_clip)
+        )
         if not pn_hits:
             return None, 1
 
@@ -1398,6 +1404,8 @@ class PDFPageInspector:
             geom_sku, geom_qty = (None, 1)
             if mp == "Meesho":
                 geom_sku, geom_qty = self._extract_meesho_product_sku_from_words(visual_lines, height + 5.0)
+            elif mp == "Snapdeal":
+                geom_sku, geom_qty = self.extract_snapdeal_product_details(page, rect)
             return PageInspectionResult(
                 page_number=page_index + 1,
                 width=width,

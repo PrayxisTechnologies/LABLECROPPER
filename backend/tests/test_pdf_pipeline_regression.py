@@ -467,3 +467,41 @@ def test_flipkart_sku_extraction_avoids_unmatched_seller_and_populates_pages(tmp
     asyncio.run(_run())
 
 
+def test_snapdeal_suborder_code_pipe_sku_extraction(tmp_path: Path, monkeypatch):
+    async def _run():
+        monkeypatch.setenv("STORAGE_DIR", str(tmp_path))
+        from app.core.config import get_settings
+        get_settings.cache_clear()
+
+        def _build_sd_suborder_label(doc: fitz.Document) -> None:
+            page = doc.new_page(width=288.0, height=432.0)
+            page.draw_rect(fitz.Rect(6, 6, 282, 426), color=(0, 0, 0), width=1.0)
+            page.insert_text(fitz.Point(16, 40), "SHADOWFAX", fontsize=10)
+            page.insert_text(fitz.Point(16, 65), "SF4649109120SDM", fontsize=9)
+            page.insert_text(fitz.Point(16, 110), "DELIVERY ADDRESS", fontsize=9)
+            page.insert_text(fitz.Point(16, 126), "Golu, Kasturba Nagar Delhi", fontsize=8)
+            page.insert_text(fitz.Point(16, 142), "PIN 110032", fontsize=8)
+            page.insert_text(fitz.Point(45, 175), "SUBORDER CODE", fontsize=8)
+            page.insert_text(fitz.Point(225, 175), "QUANTITY", fontsize=8)
+            page.insert_text(fitz.Point(25, 200), "77163553039 | RSPKPO10GREEN01", fontsize=8)
+            page.insert_text(fitz.Point(242, 200), "1", fontsize=8)
+            page.insert_text(fitz.Point(16, 250), "SELLER ADDRESS", fontsize=8)
+            page.insert_text(fitz.Point(150, 245), "Snapdeal Reference No", fontsize=8)
+
+        pdf_bytes = _build_pdf_bytes(_build_sd_suborder_label)
+        processor = PDFBatchProcessor()
+        resp = await processor.process_batch(
+            files=[_MemoryUploadFile("sd_suborder_sku.pdf", pdf_bytes)],
+            config=ProcessingConfig(sort_by=SortCriterion.ORIGINAL, remove_invoice=True),
+            use_parallel=False,
+        )
+        assert resp.total_labels_generated == 1
+        sku_names = [s.sku for s in resp.all_skus]
+        assert "RSPKPO10GREEN01" in sku_names
+        assert all("SKU not found" not in s and "77163553039" not in s for s in sku_names)
+        assert resp.all_skus[0].quantity == 1
+
+    asyncio.run(_run())
+
+
+
