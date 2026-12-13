@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useCallback, useEffect, useState } from "react";
+import React, { useCallback, useEffect, useRef, useState } from "react";
 import Link from "next/link";
 import {
   apiCreateInventoryItem,
@@ -35,6 +35,8 @@ export default function StockManagementPage() {
   const [savingId, setSavingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const hasLoadedOnceRef = useRef<boolean>(false);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   // Add / Set SKU Stock Modal state
   const [showAddModal, setShowAddModal] = useState<boolean>(false);
@@ -60,8 +62,36 @@ export default function StockManagementPage() {
     }
   };
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
+  const computeItemStatus = (qty: number, threshold: number, track: boolean): InventoryItem["status"] => {
+    if (!track) return "untracked";
+    if (qty <= 0) return "out_of_stock";
+    if (qty <= threshold) return "low_stock";
+    return "healthy";
+  };
+
+  const applySummaryDelta = (prev: InventorySummaryMetrics, oldItem: InventoryItem, newItem: InventoryItem): InventorySummaryMetrics => {
+    const oldWasTracked = Boolean(oldItem.track_stock && oldItem.stock_qty !== null);
+    const newIsTracked = Boolean(newItem.track_stock && newItem.stock_qty !== null);
+    const oldQty = oldWasTracked ? Number(oldItem.stock_qty || 0) : 0;
+    const newQty = newIsTracked ? Number(newItem.stock_qty || 0) : 0;
+    const oldLow = oldItem.status === "low_stock" ? 1 : 0;
+    const newLow = newItem.status === "low_stock" ? 1 : 0;
+    const oldOut = oldItem.status === "out_of_stock" ? 1 : 0;
+    const newOut = newItem.status === "out_of_stock" ? 1 : 0;
+
+    return {
+      ...prev,
+      tracked_skus: prev.tracked_skus + (newIsTracked ? 1 : 0) - (oldWasTracked ? 1 : 0),
+      total_units_in_stock: Math.max(0, prev.total_units_in_stock + (newQty - oldQty)),
+      low_stock_count: Math.max(0, prev.low_stock_count + (newLow - oldLow)),
+      out_of_stock_count: Math.max(0, prev.out_of_stock_count + (newOut - oldOut)),
+    };
+  };
+
+  const loadData = useCallback(async (silent = false) => {
+    if (!silent && !hasLoadedOnceRef.current) {
+      setLoading(true);
+    }
     setErrorMsg(null);
     try {
       const [invRes, txRes] = await Promise.all([
@@ -71,6 +101,7 @@ export default function StockManagementPage() {
         }),
         apiGetStockTransactions({ page: 1, size: 50 }),
       ]);
+      hasLoadedOnceRef.current = true;
       setItems(invRes.items || []);
       setSummary(invRes.summary);
       setTransactions(txRes.items || []);
@@ -83,27 +114,48 @@ export default function StockManagementPage() {
   }, [searchQuery, statusFilter]);
 
   useEffect(() => {
-    loadData();
+    loadData(hasLoadedOnceRef.current);
   }, [loadData]);
 
   const showToast = (msg: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
     setSuccessMsg(msg);
-    setTimeout(() => setSuccessMsg(null), 4000);
+    toastTimerRef.current = setTimeout(() => setSuccessMsg(null), 3500);
   };
 
   const handleQuickRestock = async (item: InventoryItem, delta: number) => {
     setSavingId(item.id);
     setErrorMsg(null);
+
+    const prevQty = Number(item.stock_qty ?? 0);
+    const nextQty = Math.max(0, prevQty + delta);
+    const optimisticItem: InventoryItem = {
+      ...item,
+      track_stock: true,
+      stock_qty: nextQty,
+      status: computeItemStatus(nextQty, item.low_stock_threshold ?? 10, true),
+    };
+
+    // Instant in-place UI update (zero full-table loading flash)
+    setItems((prev) => prev.map((row) => (row.id === item.id ? optimisticItem : row)));
+    setSummary((prev) => applySummaryDelta(prev, item, optimisticItem));
+
     try {
-      await apiUpdateInventoryItem(item.id, {
+      const updated = await apiUpdateInventoryItem(item.id, {
         restock_delta: delta,
         track_stock: true,
         notes: `Quick restock +${delta} ${item.unit || "pcs"}`,
       });
-      await loadData();
+      setItems((prev) => prev.map((row) => (row.id === item.id ? updated : row)));
+      void loadData(true);
       notifyBannerRefresh();
-      showToast(`${item.sku_code}: +${delta} ${item.unit || "pcs"} added to stock!`);
+      showToast(`${item.sku_code}: +${delta} ${item.unit || "pcs"} added (Now ${updated.stock_qty} ${updated.unit || "pcs"})`);
     } catch (err: unknown) {
+      // Roll back optimistic state on error
+      setItems((prev) => prev.map((row) => (row.id === item.id ? item : row)));
+      setSummary((prev) => applySummaryDelta(prev, optimisticItem, item));
       setErrorMsg(err instanceof Error ? err.message : "Failed to restock.");
     } finally {
       setSavingId(null);
@@ -129,7 +181,7 @@ export default function StockManagementPage() {
       const parsedQty = Math.max(0, parseInt(editQty || "0", 10) || 0);
       const parsedThresh = Math.max(0, parseInt(editThreshold || "10", 10) || 0);
 
-      await apiUpdateInventoryItem(editingItem.id, {
+      const updated = await apiUpdateInventoryItem(editingItem.id, {
         stock_qty: parsedQty,
         low_stock_threshold: parsedThresh,
         track_stock: editTrackStock,
@@ -137,8 +189,10 @@ export default function StockManagementPage() {
         notes: editNotes.trim() || undefined,
       });
 
+      setItems((prev) => prev.map((row) => (row.id === editingItem.id ? updated : row)));
+      setSummary((prev) => applySummaryDelta(prev, editingItem, updated));
       setEditingItem(null);
-      await loadData();
+      void loadData(true);
       notifyBannerRefresh();
       showToast(`${editingItem.sku_code} stock updated (${parsedQty} ${editUnit}).`);
     } catch (err: unknown) {
@@ -173,7 +227,7 @@ export default function StockManagementPage() {
       setNewThreshold("10");
       setNewUnit("pcs");
       setNewNotes("");
-      await loadData();
+      await loadData(true);
       notifyBannerRefresh();
       showToast(`SKU '${cleanSku}' stock saved (${parsedQty} ${newUnit.trim() || "pcs"})!`);
     } catch (err: unknown) {
