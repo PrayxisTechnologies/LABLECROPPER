@@ -81,17 +81,14 @@ async def inspect_uploaded_labels(
             from app.api.v1.endpoints.skus import _get_user_clauses
             user_clauses = _get_user_clauses(user_id, current_user.get("email"))
             try:
-                u_skus, u_decisions = await asyncio.gather(
-                    db.user_skus.find({
-                        "$or": user_clauses,
-                        "is_active": {"$ne": False},
-                    }).to_list(length=1000),
-                    db.sku_decisions.find({"$or": user_clauses}).to_list(length=500),
-                )
+                u_skus = await db.user_skus.find({
+                    "$or": user_clauses,
+                    "is_active": {"$ne": False},
+                }).to_list(length=1000)
             except Exception:
-                u_skus, u_decisions = [], []
+                u_skus = []
             if u_skus:
-                sku_engine = SKUIntelligenceEngine(user_skus=u_skus, user_decisions=u_decisions)
+                sku_engine = SKUIntelligenceEngine(user_skus=u_skus, user_decisions=None)
 
     total_pages = 0
     total_labels = 0
@@ -365,7 +362,8 @@ async def process_labels(
         smart_sku_detection=smart_sku_detection,
     )
 
-    # Fetch user's personal SKU database and saved decisions if authenticated
+    # Fetch user's active personal SKU database if authenticated (single source of truth;
+    # ignores stale batch split/override decisions so unsaved or deleted SKUs never leak back).
     user_skus = None
     user_decisions = None
     user_id = None
@@ -376,18 +374,15 @@ async def process_labels(
             from app.api.v1.endpoints.skus import _get_user_clauses
             user_clauses = _get_user_clauses(user_id, current_user.get("email"))
             try:
-                user_skus, user_decisions = await asyncio.wait_for(
-                    asyncio.gather(
-                        db.user_skus.find({
-                            "$or": user_clauses,
-                            "is_active": {"$ne": False},
-                        }).to_list(length=1000),
-                        db.sku_decisions.find({"$or": user_clauses}).to_list(length=500),
-                    ),
+                user_skus = await asyncio.wait_for(
+                    db.user_skus.find({
+                        "$or": user_clauses,
+                        "is_active": {"$ne": False},
+                    }).to_list(length=1000),
                     timeout=1.0,
                 )
             except Exception:
-                user_skus, user_decisions = [], []
+                user_skus = []
 
     try:
         result = await batch_processor.process_batch(
@@ -462,18 +457,15 @@ async def process_labels_async(
             from app.api.v1.endpoints.skus import _get_user_clauses
             user_clauses = _get_user_clauses(user_id, current_user.get("email"))
             try:
-                user_skus, user_decisions = await asyncio.wait_for(
-                    asyncio.gather(
-                        db.user_skus.find({
-                            "$or": user_clauses,
-                            "is_active": {"$ne": False},
-                        }).to_list(length=1000),
-                        db.sku_decisions.find({"$or": user_clauses}).to_list(length=500),
-                    ),
+                user_skus = await asyncio.wait_for(
+                    db.user_skus.find({
+                        "$or": user_clauses,
+                        "is_active": {"$ne": False},
+                    }).to_list(length=1000),
                     timeout=1.5,
                 )
             except Exception:
-                user_skus, user_decisions = [], []
+                user_skus = []
 
     jid, job_dir, valid_file_specs, init_warnings, total_input_pages, upload_ms = await batch_processor.stage_uploaded_files(
         files=files,
@@ -714,7 +706,11 @@ async def get_page_preview(
         page = doc[page_number - 1]
         pix = page.get_pixmap(dpi=150)
         png_bytes = pix.tobytes("png")
-        return Response(content=png_bytes, media_type="image/png")
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Cache-Control": "no-cache, must-revalidate"},
+        )
     finally:
         doc.close()
 

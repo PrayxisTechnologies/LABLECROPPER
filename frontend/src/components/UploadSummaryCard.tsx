@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { UploadInspectionResponse, SortOption, UserSKU, MarketplaceSummary, PageProcessingRecord, SubSkuSummary, MainSkuSummary } from "@/lib/types";
 import { apiCreateSku, apiGetSkus, apiUpdateSku } from "@/lib/api-auth";
 
@@ -632,41 +632,8 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
         .filter(Boolean);
       const finalKws = parsedKws.length > 0 ? Array.from(new Set(parsedKws)) : [cleanNewSku];
 
-      // Update in personal catalog if authenticated
-      const existingDoc = userSkusMap[oldSkuName.trim().toUpperCase()] || userSkusMap[cleanNewSku];
-      const skuId = existingDoc?.id || (existingDoc as any)?._id;
-      if (existingDoc && skuId) {
-        try {
-          await apiUpdateSku(skuId, {
-            sku_code: cleanNewSku,
-            product_name: cleanNewSku,
-            keywords: finalKws,
-          });
-          setUserSkusMap((prev) => ({
-            ...prev,
-            [cleanNewSku]: { ...existingDoc, sku_code: cleanNewSku, product_name: cleanNewSku, keywords: finalKws },
-          }));
-        } catch (e) {
-          console.warn("apiUpdateSku failed:", e);
-        }
-      } else {
-        try {
-          const created = await apiCreateSku({
-            sku_code: cleanNewSku,
-            product_name: cleanNewSku,
-            keywords: finalKws,
-            aliases: [],
-            priority: 0,
-            is_active: true,
-          });
-          setUserSkusMap((prev) => ({
-            ...prev,
-            [cleanNewSku]: created,
-          }));
-        } catch (e) {
-          console.warn("apiCreateSku failed:", e);
-        }
-      }
+      // Note: Permanent catalog (db.user_skus) is only updated when the user explicitly
+      // clicks "Save SKU" or "Save All New SKUs" — never automatically during batch editing.
 
       // Re-assign all sub-SKUs across all groups that match the updated keywords
       const upperKws = new Set(finalKws.map((k) => k.trim().toUpperCase()));
@@ -779,17 +746,60 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
     }
   };
 
-  const handleSaveSkuToCatalog = async (skuName: string, subSkus?: { sku: string }[]) => {
+  const getUnsavedDetailsForGroup = useCallback(
+    (group: MainSkuSummary) => {
+      const cleanCode = group.main_sku.trim().toUpperCase();
+      const savedDoc = userSkusMap[cleanCode];
+      const batchVariants = (group.sub_skus || [])
+        .map((s) => s.sku?.trim())
+        .filter((s): s is string => Boolean(s) && !isUnmatchedPlaceholder(s) && s.toUpperCase() !== "UNMATCHED");
+
+      if (!savedDoc) {
+        return {
+          isNewSku: true,
+          newVariants: Array.from(new Set([cleanCode, ...batchVariants])),
+          hasUnsaved: true,
+        };
+      }
+
+      const savedLowSet = new Set(
+        [cleanCode, ...(savedDoc.keywords || []), ...(savedDoc.aliases || [])]
+          .map((k) => k.trim().toLowerCase())
+          .filter(Boolean)
+      );
+      const newVariants = Array.from(
+        new Set(batchVariants.filter((v) => !savedLowSet.has(v.toLowerCase())))
+      );
+      return {
+        isNewSku: false,
+        newVariants,
+        hasUnsaved: newVariants.length > 0,
+      };
+    },
+    [userSkusMap]
+  );
+
+  const handleSaveSkuToCatalog = async (skuName: string, subSkus?: { sku: string }[], singleVariantKey?: string) => {
     const cleanName = skuName.trim().toUpperCase();
-    setSavingCatalogSku(cleanName);
+    const cleanSingle = singleVariantKey?.trim();
+    const savingKey = cleanSingle ? `${cleanName}::${cleanSingle.toUpperCase()}` : cleanName;
+    setSavingCatalogSku(savingKey);
     setInlineError(null);
     try {
-      const kws = subSkus && subSkus.length > 0
-        ? Array.from(new Set([cleanName, ...subSkus.map((s) => s.sku).filter((s) => Boolean(s) && s !== "UNMATCHED")]))
-        : [cleanName];
+      const effectiveSubSkus = cleanSingle ? [{ sku: cleanSingle }] : subSkus;
+      const batchKws =
+        effectiveSubSkus && effectiveSubSkus.length > 0
+          ? effectiveSubSkus
+              .map((s) => s.sku?.trim())
+              .filter((s): s is string => Boolean(s) && !isUnmatchedPlaceholder(s) && s.toUpperCase() !== "UNMATCHED")
+          : [];
 
-      // Validate cross-SKU uniqueness against userSkusMap
-      for (const kw of kws) {
+      const existingDoc = userSkusMap[cleanName];
+      const existingId = existingDoc?.id || (existingDoc as any)?._id;
+
+      // Check cross-SKU uniqueness against OTHER SKUs in userSkusMap
+      const candidateCheck = Array.from(new Set([cleanName, ...batchKws]));
+      for (const kw of candidateCheck) {
         const lowerKw = kw.toLowerCase();
         for (const [otherCode, otherDoc] of Object.entries(userSkusMap)) {
           if (otherCode !== cleanName) {
@@ -801,19 +811,37 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
         }
       }
 
-      const created = await apiCreateSku({
-        sku_code: cleanName,
-        product_name: cleanName,
-        keywords: kws,
-        aliases: [],
-        priority: 0,
-        is_active: true,
-      });
+      if (existingDoc && existingId) {
+        const currentKws = existingDoc.keywords || [];
+        const existingLow = new Set([cleanName.toLowerCase(), ...currentKws.map((k) => k.trim().toLowerCase())]);
+        const newOnly = batchKws.filter((k) => !existingLow.has(k.toLowerCase()));
+        if (newOnly.length > 0) {
+          const mergedKws = Array.from(new Set([...currentKws, ...newOnly]));
+          const updated = await apiUpdateSku(existingId, { keywords: mergedKws });
+          setUserSkusMap((prev) => ({
+            ...prev,
+            [cleanName]: updated || { ...existingDoc, keywords: mergedKws },
+          }));
+        }
+      } else {
+        const kws = Array.from(new Set([cleanName, ...batchKws]));
+        const created = await apiCreateSku({
+          sku_code: cleanName,
+          product_name: cleanName,
+          keywords: kws,
+          aliases: [],
+          priority: 0,
+          is_active: true,
+        });
+        setUserSkusMap((prev) => ({
+          ...prev,
+          [cleanName]: created,
+        }));
+      }
 
-      setUserSkusMap((prev) => ({
-        ...prev,
-        [cleanName]: created,
-      }));
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("labelflow-stock-updated"));
+      }
       setEditSuccessSku(cleanName);
       setTimeout(() => setEditSuccessSku(null), 4000);
     } catch (err: unknown) {
@@ -831,45 +859,8 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
     try {
       const cleanTarget = targetSku.trim().toUpperCase();
       const cleanVariant = variantSku.trim();
-      const saveableKw = !isUnmatchedPlaceholder(cleanVariant);
 
-      // 1. Fast DB Save in background (only persist real SKU keywords, never UNMATCHED placeholder)
-      const existingDoc = userSkusMap[cleanTarget];
-      const skuId = existingDoc?.id || (existingDoc as any)?._id;
-      if (existingDoc && skuId) {
-        const currentKws = existingDoc.keywords || [];
-        if (saveableKw && !currentKws.map((k) => k.toLowerCase()).includes(cleanVariant.toLowerCase())) {
-          const updatedKws = [...currentKws, cleanVariant];
-          try {
-            await apiUpdateSku(skuId, { keywords: updatedKws });
-            setUserSkusMap((prev) => ({
-              ...prev,
-              [cleanTarget]: { ...existingDoc, keywords: updatedKws },
-            }));
-          } catch (e) {
-            console.warn("apiUpdateSku failed:", e);
-          }
-        }
-      } else {
-        try {
-          const created = await apiCreateSku({
-            sku_code: cleanTarget,
-            product_name: cleanTarget,
-            keywords: saveableKw ? [cleanTarget, cleanVariant] : [cleanTarget],
-            aliases: [],
-            priority: 0,
-            is_active: true,
-          });
-          setUserSkusMap((prev) => ({
-            ...prev,
-            [cleanTarget]: created,
-          }));
-        } catch (e) {
-          console.warn("apiCreateSku failed:", e);
-        }
-      }
-
-      // 2. Instant Local UI State Update (< 50ms, zero lag!)
+      // Batch-only grouping (never auto-adds to Personal SKU Database until user clicks Save SKU / Save All New SKUs)
       setLocalMainSkus((prev) => {
         let movedSub: any = null;
 
@@ -913,7 +904,7 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
         return next;
       });
 
-      // 3. Queue resolution for 1-click PDF update
+      // Queue resolution for 1-click PDF update
       setPendingResolutions((prev) => [
         ...prev.filter((r) => r.oldSku !== cleanVariant),
         { oldSku: cleanVariant, newSku: cleanTarget, keyword: cleanVariant },
@@ -940,26 +931,7 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
     try {
       const cleanVariant = variantSku.trim();
 
-      // 1. Save new SKU in personal catalog
-      const saveableKw = !isUnmatchedPlaceholder(cleanVariant);
-      try {
-        const created = await apiCreateSku({
-          sku_code: cleanName,
-          product_name: cleanName,
-          keywords: saveableKw ? Array.from(new Set([cleanName, cleanVariant])) : [cleanName],
-          aliases: [],
-          priority: 0,
-          is_active: true,
-        });
-        setUserSkusMap((prev) => ({
-          ...prev,
-          [cleanName]: created,
-        }));
-      } catch (e) {
-        console.warn("apiCreateSku failed:", e);
-      }
-
-      // 2. Instant Local UI State Update
+      // Batch-only grouping (user explicitly saves to Personal SKU Database via Save SKU / Save All New SKUs)
       setLocalMainSkus((prev) => {
         let movedSub: any = null;
 
@@ -1003,7 +975,7 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
         return next;
       });
 
-      // 3. Queue resolution for 1-click PDF update
+      // Queue resolution for 1-click PDF update
       setPendingResolutions((prev) => [
         ...prev.filter((r) => r.oldSku !== cleanVariant),
         { oldSku: cleanVariant, newSku: cleanName, keyword: cleanVariant },
@@ -1030,71 +1002,16 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
     setIsSavingSku(true);
     try {
       let targetSku = "";
-      const validKeywords = selectedList.filter((s) => !isUnmatchedPlaceholder(s));
 
       if (bulkSelectMode === "existing") {
         targetSku = (bulkSelectTargetSku || allKnownCodes[0] || "").trim().toUpperCase();
         if (!targetSku) {
           throw new Error("Please select an existing SKU or create a new SKU.");
         }
-        const existingDoc = userSkusMap[targetSku];
-        const skuId = existingDoc?.id || (existingDoc as any)?._id;
-        if (existingDoc && skuId) {
-          if (validKeywords.length > 0) {
-            const currentKws = existingDoc.keywords || [];
-            const lowerSet = new Set(currentKws.map((k) => k.toLowerCase()));
-            const toAdd = validKeywords.filter((k) => !lowerSet.has(k.toLowerCase()));
-            if (toAdd.length > 0) {
-              const updatedKws = [...currentKws, ...toAdd];
-              try {
-                await apiUpdateSku(skuId, { keywords: updatedKws });
-                setUserSkusMap((prev) => ({
-                  ...prev,
-                  [targetSku]: { ...existingDoc, keywords: updatedKws },
-                }));
-              } catch (e) {
-                console.warn("apiUpdateSku bulk failed:", e);
-              }
-            }
-          }
-        } else {
-          try {
-            const created = await apiCreateSku({
-              sku_code: targetSku,
-              product_name: targetSku,
-              keywords: Array.from(new Set([targetSku, ...validKeywords])),
-              aliases: [],
-              priority: 0,
-              is_active: true,
-            });
-            setUserSkusMap((prev) => ({
-              ...prev,
-              [targetSku]: created,
-            }));
-          } catch (e) {
-            console.warn("apiCreateSku bulk failed:", e);
-          }
-        }
       } else {
         targetSku = bulkSelectNewSkuName.trim().toUpperCase();
         if (!targetSku) {
           throw new Error("Please enter a new SKU name.");
-        }
-        try {
-          const created = await apiCreateSku({
-            sku_code: targetSku,
-            product_name: targetSku,
-            keywords: Array.from(new Set([targetSku, ...validKeywords])),
-            aliases: [],
-            priority: 0,
-            is_active: true,
-          });
-          setUserSkusMap((prev) => ({
-            ...prev,
-            [targetSku]: created,
-          }));
-        } catch (e) {
-          console.warn("apiCreateSku bulk failed:", e);
         }
       }
 
@@ -1187,61 +1104,10 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
         if (!targetSku) {
           throw new Error("Kripya existing SKU select karein ya 'New SKU banana hai' choose karein.");
         }
-
-        // Add keyword to catalog in background
-        const existingDoc = userSkusMap[targetSku];
-        const skuId = existingDoc?.id || (existingDoc as any)?._id;
-        if (existingDoc && skuId) {
-          const currentKws = existingDoc.keywords || [];
-          const updatedKws = Array.from(new Set([...currentKws, rawKw]));
-          try {
-            await apiUpdateSku(skuId, { keywords: updatedKws });
-            setUserSkusMap((prev) => ({
-              ...prev,
-              [targetSku]: { ...existingDoc, keywords: updatedKws },
-            }));
-          } catch (e) {
-            console.warn("apiUpdateSku failed:", e);
-          }
-        } else {
-          try {
-            const created = await apiCreateSku({
-              sku_code: targetSku,
-              product_name: targetSku,
-              keywords: [targetSku, rawKw],
-              aliases: [],
-              priority: 0,
-              is_active: true,
-            });
-            setUserSkusMap((prev) => ({
-              ...prev,
-              [targetSku]: created,
-            }));
-          } catch (e) {
-            console.warn("apiCreateSku failed:", e);
-          }
-        }
       } else {
         targetSku = bulkNewSkuName.trim().toUpperCase();
         if (!targetSku) {
           throw new Error("Kripya naya SKU name enter karein (jaise 'BROWN' ya 'ROSPACK-BROWN').");
-        }
-
-        try {
-          const created = await apiCreateSku({
-            sku_code: targetSku,
-            product_name: targetSku,
-            keywords: Array.from(new Set([targetSku, rawKw])),
-            aliases: [],
-            priority: 0,
-            is_active: true,
-          });
-          setUserSkusMap((prev) => ({
-            ...prev,
-            [targetSku]: created,
-          }));
-        } catch (e) {
-          console.warn("apiCreateSku failed:", e);
         }
       }
 
@@ -1318,6 +1184,93 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
       return u !== "UNKNOWN" && u !== "UNKNOWN SKUS" && u !== "UNMATCHED";
     });
   }, [localMainSkus]);
+
+  const unsavedSkuEntries = useMemo(() => {
+    return availableMainSkus
+      .map((group) => ({
+        group,
+        details: getUnsavedDetailsForGroup(group),
+      }))
+      .filter((entry) => entry.details.hasUnsaved);
+  }, [availableMainSkus, getUnsavedDetailsForGroup]);
+
+  const handleSaveAllNewSkus = async () => {
+    if (unsavedSkuEntries.length === 0) return;
+    setSavingCatalogSku("__ALL__");
+    setInlineError(null);
+    let savedCount = 0;
+    try {
+      const nextMap = { ...userSkusMap };
+      for (const { group } of unsavedSkuEntries) {
+        const cleanName = group.main_sku.trim().toUpperCase();
+        const batchKws = (group.sub_skus || [])
+          .map((s) => s.sku?.trim())
+          .filter((s): s is string => Boolean(s) && !isUnmatchedPlaceholder(s) && s.toUpperCase() !== "UNMATCHED");
+
+        const existingDoc = nextMap[cleanName];
+        const existingId = existingDoc?.id || (existingDoc as any)?._id;
+
+        if (existingDoc && existingId) {
+          const currentKws = existingDoc.keywords || [];
+          const existingLow = new Set([cleanName.toLowerCase(), ...currentKws.map((k) => k.trim().toLowerCase())]);
+          const newOnly = batchKws.filter((k) => {
+            const low = k.toLowerCase();
+            if (existingLow.has(low)) return false;
+            // Skip keywords already owned by another SKU
+            for (const [otherCode, otherDoc] of Object.entries(nextMap)) {
+              if (otherCode !== cleanName) {
+                const otherVals = [otherCode.toLowerCase(), ...(otherDoc.keywords || []).map((ok) => ok.toLowerCase())];
+                if (otherVals.includes(low)) return false;
+              }
+            }
+            return true;
+          });
+          if (newOnly.length > 0) {
+            const mergedKws = Array.from(new Set([...currentKws, ...newOnly]));
+            const updated = await apiUpdateSku(existingId, { keywords: mergedKws });
+            nextMap[cleanName] = updated || { ...existingDoc, keywords: mergedKws };
+            savedCount += 1;
+          }
+        } else {
+          const kws = Array.from(
+            new Set(
+              [cleanName, ...batchKws].filter((k) => {
+                const low = k.toLowerCase();
+                for (const [otherCode, otherDoc] of Object.entries(nextMap)) {
+                  if (otherCode !== cleanName) {
+                    const otherVals = [otherCode.toLowerCase(), ...(otherDoc.keywords || []).map((ok) => ok.toLowerCase())];
+                    if (otherVals.includes(low)) return false;
+                  }
+                }
+                return true;
+              })
+            )
+          );
+          const created = await apiCreateSku({
+            sku_code: cleanName,
+            product_name: cleanName,
+            keywords: kws.length > 0 ? kws : [cleanName],
+            aliases: [],
+            priority: 0,
+            is_active: true,
+          });
+          nextMap[cleanName] = created;
+          savedCount += 1;
+        }
+      }
+      setUserSkusMap(nextMap);
+      if (typeof window !== "undefined") {
+        window.dispatchEvent(new Event("labelflow-stock-updated"));
+      }
+      setEditSuccessSku(savedCount > 0 ? "__ALL__" : null);
+      setTimeout(() => setEditSuccessSku(null), 4000);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : "Failed to save all SKUs to personal catalog.";
+      setInlineError(msg);
+    } finally {
+      setSavingCatalogSku(null);
+    }
+  };
 
   const unknownGroup = useMemo(() => {
     const rawUnknown = localMainSkus.find((g) => {
@@ -1668,7 +1621,27 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
           <select
             id="sort-select"
             value={selectedSort}
-            onChange={(e) => setSelectedSort(e.target.value as SortOption)}
+            onChange={(e) => {
+              const nextSort = e.target.value as SortOption;
+              setSelectedSort(nextSort);
+              const nextParams = {
+                sort: nextSort,
+                excluded_main_skus: Array.from(excludedMainSkus),
+                excluded_skus: Array.from(excludedSkus),
+                excluded_couriers: Array.from(excludedCouriers),
+                excluded_marketplaces: Array.from(excludedMarketplaces),
+                smart_sku_detection: smartSort,
+              };
+              if (pendingResolutions.length > 0 && onConfirmSku) {
+                Promise.resolve(onConfirmSku({ resolutions: pendingResolutions, config: nextParams }))
+                  .then(() => setPendingResolutions([]))
+                  .catch(() => {});
+              } else if (onUpdateBatch) {
+                onUpdateBatch(nextParams);
+              } else if (onApplySort) {
+                onApplySort(nextSort);
+              }
+            }}
             disabled={isReSorting}
             className="flex-1 min-w-0 appearance-none bg-white dark:bg-slate-900 border border-slate-300 dark:border-slate-700/90 rounded-lg px-2.5 py-1.5 text-xs text-slate-900 dark:text-slate-200 focus:outline-none focus:border-indigo-500 dark:focus:border-indigo-400 cursor-pointer font-medium"
           >
@@ -1724,6 +1697,41 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
         {/* ======================================================== */}
         {activeTab === "main_sku" && (
           <div className="space-y-3">
+            {/* Explicit Save All New SKUs Bar (only updates Personal SKU Database when clicked) */}
+            {(unsavedSkuEntries.length > 0 || editSuccessSku === "__ALL__") && (
+              <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-indigo-50/90 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-700/60">
+                <div className="min-w-0">
+                  {editSuccessSku === "__ALL__" && unsavedSkuEntries.length === 0 ? (
+                    <span className="text-[11px] font-bold text-emerald-700 dark:text-emerald-300">
+                      ✓ All new SKUs saved to Personal SKU Database
+                    </span>
+                  ) : (
+                    <>
+                      <p className="text-[11px] font-bold text-indigo-900 dark:text-indigo-200 truncate">
+                        {unsavedSkuEntries.length} {unsavedSkuEntries.length === 1 ? "SKU has" : "SKUs have"} unsaved changes
+                      </p>
+                      <p className="text-[10px] text-indigo-700/80 dark:text-indigo-300/75 truncate">
+                        Batch-only until you save them to your SKU catalog
+                      </p>
+                    </>
+                  )}
+                </div>
+                {unsavedSkuEntries.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={handleSaveAllNewSkus}
+                    disabled={savingCatalogSku === "__ALL__"}
+                    className="px-2.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-500 text-white text-[11px] font-bold whitespace-nowrap shadow-sm transition-colors disabled:opacity-60 cursor-pointer shrink-0"
+                    title="Save all new SKUs & variants from this batch to your permanent Personal SKU Database"
+                  >
+                    {savingCatalogSku === "__ALL__"
+                      ? "Saving..."
+                      : `Save All New SKUs (${unsavedSkuEntries.length})`}
+                  </button>
+                )}
+              </div>
+            )}
+
             {/* 1. Available (Saved) Catalog SKUs */}
             {sortedAvailableMainSkus.length > 0 && (
               <div className="space-y-2.5">
@@ -1734,6 +1742,9 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
                   const courierCounts = group.courier_counts || {};
                   const excludedVariantsInGroup = (group.sub_skus || []).filter((s) => excludedSkus.has(s.sku.toUpperCase())).length;
                   const groupPages = getPagesForMainSku(group);
+                  const unsavedDetails = getUnsavedDetailsForGroup(group);
+                  const groupCodeKey = group.main_sku.trim().toUpperCase();
+                  const isSavingThisSku = savingCatalogSku === groupCodeKey || savingCatalogSku === "__ALL__";
 
                   return (
                     <div
@@ -1770,26 +1781,36 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
                               className="text-[10px] font-mono font-bold px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70 hover:bg-indigo-100 dark:hover:bg-indigo-900/70 cursor-pointer shrink-0"
                               title={`Jump PDF preview to Page ${groupPages[0]} (${groupPages.length} label${groupPages.length > 1 ? "s" : ""})`}
                             >
-                              📍 p.{groupPages[0]}
+                              p.{groupPages[0]}
                             </button>
                           )}
-                          {/* Catalog status / Batch Only badge */}
-                          {!userSkusMap[group.main_sku.trim().toUpperCase()] && (
-                            <div className="flex items-center space-x-1 shrink-0">
-                              <span
-                                className="text-[9px] px-1.5 py-0.2 rounded font-semibold bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-700/60"
-                                title="This SKU is local to this batch and not yet saved in your permanent SKU database."
-                              >
-                                Batch Only
-                              </span>
+                          {/* Explicit Save SKU action (no auto-growth of Personal SKU Database) */}
+                          {unsavedDetails.hasUnsaved && (
+                            <div className="flex items-center space-x-1.5 shrink-0">
+                              {unsavedDetails.isNewSku && (
+                                <span
+                                  className="text-[9px] px-1.5 py-0.2 rounded font-semibold bg-amber-100 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-300 dark:border-amber-700/60"
+                                  title="This SKU is local to this batch and not yet saved in your permanent SKU database."
+                                >
+                                  Batch Only
+                                </span>
+                              )}
                               <button
                                 type="button"
                                 onClick={() => handleSaveSkuToCatalog(group.main_sku, group.sub_skus)}
-                                disabled={savingCatalogSku === group.main_sku.trim().toUpperCase()}
-                                className="text-[10px] font-bold text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white underline cursor-pointer"
-                                title="Click to save this SKU to your permanent Personal SKU Database"
+                                disabled={isSavingThisSku}
+                                className="px-2 py-0.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold shadow-sm transition-colors disabled:opacity-60 cursor-pointer"
+                                title={
+                                  unsavedDetails.isNewSku
+                                    ? "Save this SKU to your permanent Personal SKU Database"
+                                    : `Save ${unsavedDetails.newVariants.length} new variant(s) to ${groupCodeKey} in your Personal SKU Database`
+                                }
                               >
-                                {savingCatalogSku === group.main_sku.trim().toUpperCase() ? "Saving..." : "＋ Save to Catalog"}
+                                {isSavingThisSku
+                                  ? "Saving..."
+                                  : unsavedDetails.isNewSku
+                                    ? "Save SKU"
+                                    : `Save SKU (+${unsavedDetails.newVariants.length})`}
                               </button>
                             </div>
                           )}
@@ -1965,6 +1986,17 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
                             const isSubExcluded = isMainExcluded || excludedSkus.has(sub.sku.toUpperCase());
                             const subPages = getPagesForSubSku(sub);
                             const displaySubSku = formatDisplaySkuLabel(sub.sku, subPages);
+                            const cleanSubSku = sub.sku?.trim() || "";
+                            const isSaveableVariant =
+                              Boolean(cleanSubSku) &&
+                              !isUnmatchedPlaceholder(cleanSubSku) &&
+                              cleanSubSku.toUpperCase() !== "UNMATCHED";
+                            const isSubUnsaved =
+                              isSaveableVariant &&
+                              unsavedDetails.newVariants.some((v) => v.toLowerCase() === cleanSubSku.toLowerCase());
+                            const variantSavingKey = `${groupCodeKey}::${cleanSubSku.toUpperCase()}`;
+                            const isSavingVariant =
+                              savingCatalogSku === variantSavingKey || isSavingThisSku;
                             return (
                               <div key={sub.sku} className="space-y-1">
                                 <div
@@ -1972,28 +2004,50 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
                                     isSubExcluded ? "opacity-60" : ""
                                   }`}
                                 >
-                                  <button
-                                    type="button"
-                                    onClick={() => {
-                                      if (onJumpToPage && subPages.length > 0) {
-                                        onJumpToPage(subPages, displaySubSku);
-                                      }
-                                    }}
-                                    disabled={!onJumpToPage || subPages.length === 0}
-                                    className={`font-mono break-all leading-snug mr-2 text-left flex items-center gap-1.5 flex-wrap ${
-                                      onJumpToPage && subPages.length > 0
-                                        ? "hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
-                                        : ""
-                                    } ${isSubExcluded ? "line-through text-slate-400" : "text-slate-800 dark:text-slate-200"}`}
-                                    title={subPages.length > 0 ? `Click to preview in PDF (Page ${subPages[0]})` : displaySubSku}
-                                  >
-                                    <span>{displaySubSku}</span>
-                                    {onJumpToPage && subPages.length > 0 && (
-                                      <span className="text-[9px] font-bold px-1 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70">
-                                        📍 p.{subPages[0]}
-                                      </span>
+                                  <div className="flex items-center gap-1.5 flex-wrap mr-2 min-w-0">
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        if (onJumpToPage && subPages.length > 0) {
+                                          onJumpToPage(subPages, displaySubSku);
+                                        }
+                                      }}
+                                      disabled={!onJumpToPage || subPages.length === 0}
+                                      className={`font-mono break-all leading-snug text-left flex items-center gap-1.5 flex-wrap ${
+                                        onJumpToPage && subPages.length > 0
+                                          ? "hover:text-indigo-600 dark:hover:text-indigo-400 cursor-pointer"
+                                          : ""
+                                      } ${isSubExcluded ? "line-through text-slate-400" : "text-slate-800 dark:text-slate-200"}`}
+                                      title={subPages.length > 0 ? `Click to preview in PDF (Page ${subPages[0]})` : displaySubSku}
+                                    >
+                                      <span>{displaySubSku}</span>
+                                      {onJumpToPage && subPages.length > 0 && (
+                                        <span className="text-[9px] font-bold px-1 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800/70">
+                                          p.{subPages[0]}
+                                        </span>
+                                      )}
+                                    </button>
+                                    {isSaveableVariant && (
+                                      isSubUnsaved ? (
+                                        <button
+                                          type="button"
+                                          onClick={() => handleSaveSkuToCatalog(group.main_sku, [{ sku: cleanSubSku }], cleanSubSku)}
+                                          disabled={isSavingVariant}
+                                          className="px-1.5 py-0.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-[10px] font-bold shadow-sm transition-colors disabled:opacity-60 cursor-pointer shrink-0"
+                                          title={`Save '${cleanSubSku}' into ${groupCodeKey} in your Personal SKU Database`}
+                                        >
+                                          {isSavingVariant ? "Saving..." : "Save SKU"}
+                                        </button>
+                                      ) : (
+                                        <span
+                                          className="text-[9px] font-bold px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-700/60 shrink-0"
+                                          title={`Already saved in ${groupCodeKey}`}
+                                        >
+                                          ✓ Saved
+                                        </span>
+                                      )
                                     )}
-                                  </button>
+                                  </div>
                                   <div className="flex items-center space-x-1.5 shrink-0">
                                     <span className="font-mono text-[11px] text-indigo-600 dark:text-indigo-300 font-bold">
                                       {sub.label_count}
@@ -2001,41 +2055,44 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
                                     {!isMainExcluded && (
                                       <>
                                         {onConfirmSku && (
+                                            <button
+                                              type="button"
+                                              onClick={() => {
+                                                setSplittingVariant(sub.sku);
+                                                setSplitTargetSku(sub.sku.toUpperCase());
+                                                setInlineError(null);
+                                              }}
+                                              className="px-1.5 py-0.5 rounded text-[10px] font-bold border border-cyan-300 dark:border-cyan-700/60 bg-cyan-50 dark:bg-cyan-950/40 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-100 dark:hover:bg-cyan-900 cursor-pointer"
+                                              title="Move this variant into its own SKU group for THIS batch only (does not save to Personal SKUs unless you click Save SKU)"
+                                            >
+                                              ⇄ Split
+                                            </button>
+                                          )}
                                           <button
                                             type="button"
-                                            onClick={() => {
-                                              setSplittingVariant(sub.sku);
-                                              setSplitTargetSku(sub.sku.toUpperCase());
-                                              setInlineError(null);
-                                            }}
-                                            className="px-1.5 py-0.5 rounded text-[10px] font-bold border border-cyan-300 dark:border-cyan-700/60 bg-cyan-50 dark:bg-cyan-950/40 text-cyan-700 dark:text-cyan-300 hover:bg-cyan-100 dark:hover:bg-cyan-900 cursor-pointer"
-                                            title="Split this variant into a new SKU underneath"
+                                            onClick={() => toggleExcludeSku(sub.sku)}
+                                            className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
+                                              isSubExcluded
+                                                ? "bg-rose-500 text-white border-rose-400"
+                                                : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-rose-600 border-slate-200 dark:border-slate-700"
+                                            }`}
                                           >
-                                            ⇄ Split
+                                            ✕
                                           </button>
-                                        )}
-                                        <button
-                                          type="button"
-                                          onClick={() => toggleExcludeSku(sub.sku)}
-                                          className={`px-1.5 py-0.5 rounded text-[10px] font-bold border ${
-                                            isSubExcluded
-                                              ? "bg-rose-500 text-white border-rose-400"
-                                              : "bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400 hover:text-rose-600 border-slate-200 dark:border-slate-700"
-                                          }`}
-                                        >
-                                          ✕
-                                        </button>
-                                      </>
-                                    )}
-                                  </div>
-                                </div>
-
-                                {/* Inline Split Prompt */}
-                                {splittingVariant === sub.sku && (
-                                  <div className="p-2.5 rounded-lg bg-indigo-50/90 dark:bg-slate-900 border border-indigo-300 dark:border-indigo-600 space-y-2 animate-in fade-in">
-                                    <div className="flex items-center justify-between text-[11px] font-bold text-indigo-900 dark:text-indigo-200">
-                                      <span>Split &quot;{sub.sku}&quot; to New SKU:</span>
+                                        </>
+                                      )}
                                     </div>
+                                  </div>
+
+                                  {/* Inline Split Prompt */}
+                                  {splittingVariant === sub.sku && (
+                                    <div className="p-2.5 rounded-lg bg-indigo-50/90 dark:bg-slate-900 border border-indigo-300 dark:border-indigo-600 space-y-2 animate-in fade-in">
+                                      <div className="flex flex-col gap-0.5 text-[11px] text-indigo-900 dark:text-indigo-200">
+                                        <span className="font-bold">Move &quot;{sub.sku}&quot; to separate SKU (This Batch Only):</span>
+                                        <span className="text-[10px] font-normal text-indigo-700/80 dark:text-indigo-300/75">
+                                          Isse sirf is current PDF me alag group banega — Personal SKU Database me save tabhi hoga jab aap &quot;Save SKU&quot; dabayenge.
+                                        </span>
+                                      </div>
                                     <div className="flex items-center space-x-2">
                                       <input
                                         type="text"
@@ -2462,7 +2519,7 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
                                   : ""
                               }`}
                               title={
-                                subPages.length > 0
+                                onJumpToPage && subPages.length > 0
                                   ? `Click to auto-scroll PDF preview to Page ${subPages[0]}${subPages.length > 1 ? ` (click again to cycle ${subPages.length} labels)` : ""}`
                                   : displaySku
                               }
@@ -2479,7 +2536,7 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
                                 </span>
                                 {onJumpToPage && subPages.length > 0 && (
                                   <span className="text-[10px] font-mono font-bold px-1.5 py-0.2 rounded bg-indigo-50 dark:bg-indigo-950/70 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-700/70 shrink-0">
-                                    📍 p.{subPages[0]}
+                                    p.{subPages[0]}
                                   </span>
                                 )}
                               </div>
@@ -2514,6 +2571,9 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
                                       setAssignMode("existing");
                                       setSelectedExistingSku(allKnownCodes[0] || "");
                                       setInlineError(null);
+                                      if (onJumpToPage && subPages.length > 0) {
+                                        onJumpToPage(subPages, displaySku);
+                                      }
                                     }
                                   }}
                                   disabled={isConfirmingSku}
@@ -2534,6 +2594,9 @@ export const UploadSummaryCard: React.FC<UploadSummaryCardProps> = ({
                                       setAssignMode("new");
                                       setNewSkuInput(isUnmatchedPlaceholder(sub.sku) ? "" : sub.sku.toUpperCase());
                                       setInlineError(null);
+                                      if (onJumpToPage && subPages.length > 0) {
+                                        onJumpToPage(subPages, displaySku);
+                                      }
                                     }
                                   }}
                                   disabled={isConfirmingSku}

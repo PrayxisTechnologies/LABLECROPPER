@@ -504,4 +504,102 @@ def test_snapdeal_suborder_code_pipe_sku_extraction(tmp_path: Path, monkeypatch)
     asyncio.run(_run())
 
 
+def test_flipkart_centered_pipe_header_excludes_de_parfum_and_resorts(tmp_path: Path, monkeypatch):
+    async def _run():
+        monkeypatch.setenv("STORAGE_DIR", str(tmp_path))
+        from app.core.config import get_settings
+        get_settings.cache_clear()
+
+        def _build_fk_centered_pipe_batch(doc: fitz.Document) -> None:
+            # Page 1: PINK label with centered 'SKU ID | Description' and wrapped 'de Parfum - 40'
+            p1 = doc.new_page(width=595.0, height=842.0)
+            p1.draw_rect(fitz.Rect(188, 25, 407, 405), color=(0, 0, 0), width=1.2)
+            p1.insert_text(fitz.Point(195, 45), "E-Kart Logistics", fontsize=10)
+            p1.insert_text(fitz.Point(195, 65), "Ordered through Flipkart", fontsize=8)
+            p1.insert_text(fitz.Point(195, 85), "FMPC6861374567", fontsize=9)
+            p1.insert_text(fitz.Point(195, 105), "OD449382640289415101", fontsize=9)
+            # Centered header ('SKU' at x=240, 'Description' at x=268) while data starts at x=191
+            p1.insert_text(fitz.Point(240, 305), "SKU ID | Description", fontsize=8)
+            p1.insert_text(fitz.Point(385, 305), "QTY", fontsize=8)
+            p1.insert_text(fitz.Point(191, 322), "1 PERFUME-ROSPACK-_PO5-BD-PINK_40ML109 | ROSPACK Dubai", fontsize=7.5)
+            p1.insert_text(fitz.Point(196, 333), "Mirage Eau de Parfum - 40", fontsize=7.5)
+            p1.insert_text(fitz.Point(388, 322), "1", fontsize=8)
+            p1.insert_text(fitz.Point(195, 392), "Not for resale. Printed at 1159 hrs, 14/12/26", fontsize=7)
+            p1.draw_line(fitz.Point(50, 425), fitz.Point(540, 425), dashes="[3 3] 0", color=(0, 0, 0))
+            p1.insert_text(fitz.Point(195, 460), "Tax Invoice GSTIN 08FIYPD", fontsize=9)
+
+            # Page 2: GREEN label
+            p2 = doc.new_page(width=595.0, height=842.0)
+            p2.draw_rect(fitz.Rect(188, 25, 407, 405), color=(0, 0, 0), width=1.2)
+            p2.insert_text(fitz.Point(195, 45), "E-Kart Logistics", fontsize=10)
+            p2.insert_text(fitz.Point(195, 65), "Ordered through Flipkart", fontsize=8)
+            p2.insert_text(fitz.Point(195, 85), "FMPC6861374568", fontsize=9)
+            p2.insert_text(fitz.Point(195, 105), "OD449382640289415102", fontsize=9)
+            p2.insert_text(fitz.Point(240, 305), "SKU ID | Description", fontsize=8)
+            p2.insert_text(fitz.Point(385, 305), "QTY", fontsize=8)
+            p2.insert_text(fitz.Point(191, 322), "1 PERFUME-ROSPACK_GREEN-10_80ML_0019 | ROSPACK Green", fontsize=7.5)
+            p2.insert_text(fitz.Point(388, 322), "1", fontsize=8)
+            p2.insert_text(fitz.Point(195, 392), "Not for resale. Printed at 1159 hrs, 14/12/26", fontsize=7)
+            p2.draw_line(fitz.Point(50, 425), fitz.Point(540, 425), dashes="[3 3] 0", color=(0, 0, 0))
+            p2.insert_text(fitz.Point(195, 460), "Tax Invoice GSTIN 08FIYPD", fontsize=9)
+
+        user_skus = [
+            {"sku_code": "PINK", "keywords": ["PINK", "PERFUME-ROSPACK-_PO5-BD-PINK_40ML109"], "is_active": True},
+            {"sku_code": "GREEN", "keywords": ["GREEN", "PERFUME-ROSPACK_GREEN-10_80ML_0019"], "is_active": True},
+        ]
+
+        pdf_bytes = _build_pdf_bytes(_build_fk_centered_pipe_batch)
+        processor = PDFBatchProcessor()
+        resp = await processor.process_batch(
+            files=[_MemoryUploadFile("fk_centered_pipe.pdf", pdf_bytes)],
+            config=ProcessingConfig(
+                sort_by=SortCriterion.MARKETPLACE_SKU_COURIER,
+                remove_invoice=True,
+                excluded_main_skus=["GREEN"],
+            ),
+            user_skus=user_skus,
+            use_parallel=False,
+        )
+        assert resp.total_labels_detected == 2
+        assert resp.total_labels_generated == 1
+        sku_names = [s.sku for s in resp.all_skus]
+        assert "PERFUME-ROSPACK-_PO5-BD-PINK_40ML109" in sku_names
+        assert all("DE PARFUM" not in s.upper() for s in sku_names)
+        assert all(s.quantity == 1 for s in resp.all_skus)
+
+    asyncio.run(_run())
+
+
+def test_stale_or_deleted_sku_decisions_ignored_unless_active():
+    """Unsaved splits or deleted SKUs lingering in sku_decisions must NEVER match if not active in user_skus."""
+    user_skus = [
+        {"sku_code": "GREEN", "keywords": ["green"], "aliases": [], "priority": 0, "is_active": True},
+    ]
+    stale_decisions = [
+        {
+            "normalized_product_text": "perfume rospack green 10 80ml bd19",
+            "chosen_sku": "PERFUME-ROSPACK_GREEN-10_80ML_BD19",
+        },
+        {
+            "normalized_product_text": "deletedsku01",
+            "chosen_sku": "DELETED_SKU",
+        },
+    ]
+    engine = SKUIntelligenceEngine(user_skus=user_skus, user_decisions=stale_decisions)
+    assert "perfume rospack green 10 80ml bd19" not in engine.decisions_map
+    assert "deletedsku01" not in engine.decisions_map
+
+    # Unsaved/deleted SKU cannot come back as a phantom group
+    matched_deleted, _, _, _, _ = engine.match_label_text("Product Details DELETEDSKU01", candidate_sku="DELETEDSKU01")
+    assert matched_deleted is None
+
+    # Only the active SKU in Personal SKU Database ('GREEN') matches via active keyword
+    matched_green, _, _, _, _ = engine.match_label_text(
+        "SKU ID PERFUME-ROSPACK_GREEN-10_80ML_BD19",
+        candidate_sku="PERFUME-ROSPACK_GREEN-10_80ML_BD19",
+    )
+    assert matched_green == "GREEN"
+
+
+
 

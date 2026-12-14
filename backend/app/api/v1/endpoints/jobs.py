@@ -20,6 +20,7 @@ from app.schemas.processing import (
     DownloadLinks,
     ExtractedSKU,
     MarketplaceSummary,
+    PageProcessingRecord,
     ProcessingConfig,
     ProcessingJobResponse,
     SortCriterion,
@@ -518,8 +519,8 @@ async def resolve_job_ambiguity(
 
         norm_raw = normalize_text(raw_prod) if not _is_unmatched_placeholder(raw_prod) else ""
 
-        if db is not None and user_id:
-            # 1. Save or update decision rules for real product keywords (never save UNMATCHED placeholders!)
+        if db is not None and user_id and res.remember_rule:
+            # Persist decision rules & Personal SKU DB entries ONLY when user explicitly opts in (remember_rule=True)
             for single_kw in individual_kws:
                 norm_kw = normalize_text(single_kw)
                 if norm_kw:
@@ -553,7 +554,6 @@ async def resolve_job_ambiguity(
                     upsert=True,
                 )
 
-            # Keep user_skus synchronized: add newly mapped keywords to existing SKU or create if remember_rule
             from app.api.v1.endpoints.skus import _get_user_clauses
             user_email = current_user.get("email") if current_user else None
             user_clauses = _get_user_clauses(user_id, user_email)
@@ -570,7 +570,7 @@ async def resolve_job_ambiguity(
                         {"_id": existing_user_sku["_id"]},
                         {"$addToSet": {"keywords": {"$each": new_kws}}},
                     )
-            elif res.remember_rule:
+            else:
                 seed_kws = list(dict.fromkeys([clean_chosen.upper()] + individual_kws))
                 await db.user_skus.insert_one({
                     "user_id": user_id,
@@ -757,8 +757,12 @@ async def resolve_job_ambiguity(
     excluded_order_set = {str(s).strip().upper() for s in (config.excluded_order_ids or []) if str(s).strip()}
     excluded_mp_set = {s.strip().upper() for s in (config.excluded_marketplaces or []) if s.strip()}
 
+    unknown_group_aliases = {"UNKNOWN", "UNKNOWN SKUS", "OTHER", "OTHER SKU", "UNMATCHED"}
     filtered_labels: List[Dict] = []
     for lbl in active_labels:
+        # Reset stale output index before re-sorting
+        lbl["output_page_index"] = None
+
         # Check Marketplace exclusion
         lbl_mp = (lbl.get("marketplace") or "Meesho").strip().upper()
         if lbl_mp in excluded_mp_set:
@@ -777,22 +781,38 @@ async def resolve_job_ambiguity(
         if s_items:
             primary_sku = getattr(s_items[0], "sku", str(s_items[0])).strip()
             parent_desc = getattr(s_items[0], "description", None)
-            if parent_desc and str(parent_desc).strip() and str(parent_desc).strip().upper() not in ("UNMATCHED", "UNKNOWN", "UNKNOWN SKUS", "OTHER"):
+            if parent_desc and str(parent_desc).strip() and str(parent_desc).strip().upper() not in unknown_group_aliases:
                 main_sku = str(parent_desc).strip().upper()
             else:
                 main_sku = get_main_sku_group(
                     primary_sku,
                     sku_engine=fast_sku_engine,
                     user_skus=user_skus_list,
+                    full_text=lbl.get("raw_text", ""),
                     smart_sku_detection=getattr(config, "smart_sku_detection", False),
                 ).strip().upper()
+            lbl["main_sku"] = main_sku
             if main_sku in excluded_main_set:
+                continue
+            if main_sku in unknown_group_aliases and (excluded_main_set & unknown_group_aliases):
                 continue
 
             if any(getattr(si, "sku", str(si)).strip().upper() in excluded_sku_set for si in s_items):
                 continue
         else:
-            if "UNMATCHED" in excluded_main_set or "UNMATCHED" in excluded_sku_set:
+            lbl["main_sku"] = "UNMATCHED"
+            if excluded_main_set & unknown_group_aliases:
+                continue
+            ord_ref = (lbl.get("order_id") or "").strip()
+            pno_num = int(lbl.get("pno", 0)) + 1
+            unmatched_aliases = {
+                "UNMATCHED",
+                "SKU NOT DETECTED ON LABEL",
+                f"LABEL PAGE {pno_num} (SKU NOT FOUND)",
+            }
+            if ord_ref:
+                unmatched_aliases.add(f"ORDER {ord_ref.upper()} (SKU NOT FOUND)")
+            if excluded_sku_set & unmatched_aliases:
                 continue
 
         filtered_labels.append(lbl)
@@ -889,6 +909,9 @@ async def resolve_job_ambiguity(
     )
 
     courier_counts: Dict[str, int] = {}
+    for label in active_labels:
+        c_name = label.get("courier_partner") or "Unassigned"
+        courier_counts.setdefault(c_name, 0)
     for label in sorted_labels:
         c_name = label.get("courier_partner") or "Unassigned"
         courier_counts[c_name] = courier_counts.get(c_name, 0) + 1
@@ -902,6 +925,9 @@ async def resolve_job_ambiguity(
         )
 
     mp_counts: Dict[str, int] = {}
+    for label in active_labels:
+        m_name = (label.get("marketplace") or "Meesho").capitalize()
+        mp_counts.setdefault(m_name, 0)
     for label in sorted_labels:
         m_name = (label.get("marketplace") or "Meesho").capitalize()
         mp_counts[m_name] = mp_counts.get(m_name, 0) + 1
@@ -941,6 +967,32 @@ async def resolve_job_ambiguity(
         except Exception as e_inv:
             logger.warning("Stock deduction warning on ambiguity resolve for job %s: %s", job_id, str(e_inv))
 
+    rebuilt_pages: List[PageProcessingRecord] = []
+    for lbl in active_labels:
+        crop_b = lbl.get("crop_box")
+        dims = (
+            [round(crop_b.width, 1), round(crop_b.height, 1)]
+            if hasattr(crop_b, "width")
+            else []
+        )
+        rebuilt_pages.append(
+            PageProcessingRecord(
+                input_filename=lbl.get("filename") or "batch.pdf",
+                page_number=int(lbl.get("pno", 0)) + 1,
+                page_type="split_label_invoice",
+                is_label_extracted=True,
+                is_invoice_removed=True,
+                is_flagged_for_review=bool(lbl.get("is_flagged", False)),
+                review_reason=lbl.get("review_reason"),
+                courier_partner=lbl.get("courier_partner") or "Unassigned",
+                courier_confidence=0.95,
+                sku_items=lbl.get("sku_items") or [],
+                marketplace=lbl.get("marketplace") or "Meesho",
+                output_page_index=lbl.get("output_page_index"),
+                dimensions_pt=dims,
+            )
+        )
+
     updated_response = ProcessingJobResponse(
         job_id=job_id,
         status="completed",
@@ -956,7 +1008,7 @@ async def resolve_job_ambiguity(
         main_skus=main_skus,
         all_skus=all_skus,
         picklist_items=picklist_items,
-        pages=[],
+        pages=rebuilt_pages,
         warnings=["Ambiguity resolved with user confirmations."],
         has_ambiguity=False,
         ambiguous_labels=[],

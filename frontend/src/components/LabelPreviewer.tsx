@@ -1,8 +1,8 @@
 "use client";
 
-import React, { useEffect, useRef, useState, useCallback } from "react";
+import React, { useEffect, useMemo, useRef, useState, useCallback } from "react";
 import { ProcessingJobResponse } from "@/lib/types";
-import { getAbsoluteDownloadUrl, getViewPdfUrl } from "@/lib/api";
+import { getAbsoluteDownloadUrl, getPagePreviewUrl, getViewPdfUrl } from "@/lib/api";
 import { apiMarkJobPrinted } from "@/lib/api-auth";
 import { markLocalJobPrinted } from "@/lib/localHistory";
 import { trackSeoEvent } from "@/lib/analytics";
@@ -42,10 +42,17 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
   const [isPrinted, setIsPrinted] = useState<boolean>(Boolean(result.is_printed));
   const [isPreparingPrint, setIsPreparingPrint] = useState<boolean>(false);
   const [pdfBlobUrl, setPdfBlobUrl] = useState<string | null>(null);
-  const iframeRef = useRef<HTMLIFrameElement>(null);
   const printIframeRef = useRef<HTMLIFrameElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const pageRefs = useRef<(HTMLDivElement | null)[]>([]);
+  const pageInputRef = useRef<HTMLInputElement>(null);
+  const isProgrammaticScrollRef = useRef<boolean>(false);
+  const scrollResetTimerRef = useRef<number | null>(null);
+  const rafScrollRef = useRef<number | null>(null);
   const [fitZoom, setFitZoom] = useState<number>(70);
+  const [loadedPages, setLoadedPages] = useState<Record<number, boolean>>({});
+  const [failedPages, setFailedPages] = useState<Record<number, boolean>>({});
 
   useEffect(() => {
     setIsPrinted(Boolean(result.is_printed));
@@ -84,6 +91,19 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
     ? getAbsoluteDownloadUrl(result.downloads.picklist_csv)
     : null;
 
+  // Version key changes whenever job_id, sequence sort, filters, exclusions, or re-compiled timestamp change
+  const pdfVersionKey = [
+    result.job_id,
+    totalPages,
+    result.config?.sort_by || "",
+    String(result.created_at || ""),
+    (result.config?.excluded_main_skus || []).join(","),
+    (result.config?.excluded_skus || []).join(","),
+    (result.config?.excluded_couriers || []).join(","),
+    (result.config?.excluded_marketplaces || []).join(","),
+    (result.config?.excluded_order_ids || []).join(","),
+  ].join("|");
+
   // Pre-load same-origin Blob URL so Chrome Print Dialog opens directly on the same page (no new tab!)
   useEffect(() => {
     let active = true;
@@ -111,7 +131,7 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
         URL.revokeObjectURL(createdUrl);
       }
     };
-  }, [viewPdfUrl, totalPages]);
+  }, [viewPdfUrl, pdfVersionKey]);
 
   const triggerSameOriginIframePrint = useCallback((blobUrl: string) => {
     const pFrame = printIframeRef.current;
@@ -139,16 +159,7 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
       pFrame.src = blobUrl;
       return;
     }
-
-    // Fallback: try main preview iframe if same-origin
-    if (iframeRef.current?.contentWindow) {
-      try {
-        iframeRef.current.contentWindow.focus();
-        iframeRef.current.contentWindow.print();
-      } finally {
-        setIsPreparingPrint(false);
-      }
-    }
+    setIsPreparingPrint(false);
   }, []);
 
   // Direct Print handler: opens browser's native Print Dialog on same page (never opens new tab)
@@ -162,17 +173,8 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
     });
     onPrintTriggered?.(result.job_id);
 
-    // 1. Fast path: same-origin preview iframe already loaded with Blob URL
+    // 1. Fast path: print vector Blob URL in dedicated hidden same-origin iframe
     if (pdfBlobUrl) {
-      if (iframeRef.current?.contentWindow) {
-        try {
-          iframeRef.current.contentWindow.focus();
-          iframeRef.current.contentWindow.print();
-          return;
-        } catch {
-          // Fall through to dedicated hidden same-origin print iframe
-        }
-      }
       setIsPreparingPrint(true);
       triggerSameOriginIframePrint(pdfBlobUrl);
       return;
@@ -247,6 +249,160 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
     return () => window.removeEventListener("keydown", handleKeyDown);
   }, [isFullscreen, onReset, handlePrint, handleDownload]);
 
+  const safeTotalPages = Math.max(1, totalPages);
+  const safeFocusPage = Math.min(safeTotalPages, Math.max(1, focusPage || 1));
+  const [currentPage, setCurrentPage] = useState<number>(safeFocusPage);
+  const [pageInput, setPageInput] = useState<string>(String(safeFocusPage));
+
+  // Build metadata lookup for each output PDF page (dimensions + courier/SKU summary)
+  const outputPageMetaMap = useMemo(() => {
+    const map = new Map<number, { widthPt: number; heightPt: number; courier?: string; sku?: string }>();
+    for (const pg of result.pages || []) {
+      const idx = pg.output_page_index;
+      if (typeof idx === "number" && idx >= 1) {
+        const dims = pg.dimensions_pt && pg.dimensions_pt.length === 2 ? pg.dimensions_pt : [288, 432];
+        map.set(idx, {
+          widthPt: dims[0] > 0 ? dims[0] : 288,
+          heightPt: dims[1] > 0 ? dims[1] : 432,
+          courier: pg.courier_partner,
+          sku: pg.sku_items?.[0]?.sku,
+        });
+      }
+    }
+    return map;
+  }, [result.pages]);
+
+  const scrollToPage = useCallback(
+    (targetPage: number, smooth = true) => {
+      const clamped = Math.min(safeTotalPages, Math.max(1, Math.round(targetPage)));
+      setCurrentPage(clamped);
+      setPageInput(String(clamped));
+
+      const container = scrollContainerRef.current;
+      const targetEl = pageRefs.current[clamped - 1];
+      if (!container || !targetEl) return;
+
+      isProgrammaticScrollRef.current = true;
+      if (scrollResetTimerRef.current) {
+        window.clearTimeout(scrollResetTimerRef.current);
+      }
+
+      const containerRect = container.getBoundingClientRect();
+      const targetRect = targetEl.getBoundingClientRect();
+      const nextTop = container.scrollTop + (targetRect.top - containerRect.top) - 12;
+
+      container.scrollTo({
+        top: Math.max(0, nextTop),
+        behavior: smooth ? "smooth" : "auto",
+      });
+
+      scrollResetTimerRef.current = window.setTimeout(() => {
+        isProgrammaticScrollRef.current = false;
+      }, smooth ? 550 : 80);
+    },
+    [safeTotalPages]
+  );
+
+  const currentPageRef = useRef<number>(safeFocusPage);
+  useEffect(() => {
+    currentPageRef.current = currentPage;
+  }, [currentPage]);
+
+  // Reset image cache cleanly when compiled PDF changes (sort/filter/job change)
+  useEffect(() => {
+    setLoadedPages({});
+    setFailedPages({});
+    const clamped = Math.min(safeTotalPages, Math.max(1, currentPageRef.current));
+    if (clamped !== currentPageRef.current) {
+      setCurrentPage(clamped);
+      currentPageRef.current = clamped;
+    }
+    if (document.activeElement !== pageInputRef.current) {
+      setPageInput(String(clamped));
+    }
+  }, [pdfVersionKey, safeTotalPages]);
+
+  // Reset to page 1 when a brand-new job is opened
+  useEffect(() => {
+    setCurrentPage(1);
+    currentPageRef.current = 1;
+    setPageInput("1");
+    if (scrollContainerRef.current) {
+      scrollContainerRef.current.scrollTo({ top: 0, behavior: "auto" });
+    }
+  }, [result.job_id]);
+
+  // Jump automatically whenever focusNonce increments (e.g. clicking a SKU / p.N badge)
+  useEffect(() => {
+    if (focusNonce > 0) {
+      scrollToPage(safeFocusPage, true);
+    }
+  }, [focusNonce, safeFocusPage, scrollToPage]);
+
+  // Cleanup scroll timers / animation frames
+  useEffect(() => {
+    return () => {
+      if (scrollResetTimerRef.current) {
+        window.clearTimeout(scrollResetTimerRef.current);
+      }
+      if (rafScrollRef.current) {
+        window.cancelAnimationFrame(rafScrollRef.current);
+      }
+    };
+  }, []);
+
+  // Real-time scroll listener: updates currentPage (e.g. 1/6 -> 2/6) smoothly as user scrolls
+  const handlePreviewScroll = useCallback(() => {
+    if (isProgrammaticScrollRef.current) return;
+    if (rafScrollRef.current) return;
+
+    rafScrollRef.current = window.requestAnimationFrame(() => {
+      rafScrollRef.current = null;
+      const container = scrollContainerRef.current;
+      if (!container) return;
+
+      const containerRect = container.getBoundingClientRect();
+      const probeY = containerRect.top + Math.min(180, containerRect.height * 0.35);
+
+      let bestPage = 1;
+      let bestDistance = Number.POSITIVE_INFINITY;
+
+      for (let i = 0; i < safeTotalPages; i++) {
+        const el = pageRefs.current[i];
+        if (!el) continue;
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= probeY && rect.bottom >= probeY) {
+          bestPage = i + 1;
+          bestDistance = 0;
+          break;
+        }
+        const dist = Math.abs(rect.top + rect.height * 0.5 - probeY);
+        if (dist < bestDistance) {
+          bestDistance = dist;
+          bestPage = i + 1;
+        }
+      }
+
+      if (bestPage !== currentPageRef.current) {
+        currentPageRef.current = bestPage;
+        setCurrentPage(bestPage);
+        if (document.activeElement !== pageInputRef.current) {
+          setPageInput(String(bestPage));
+        }
+      }
+    });
+  }, [safeTotalPages]);
+
+  const commitPageInput = useCallback(() => {
+    const parsed = parseInt(pageInput.trim(), 10);
+    if (Number.isNaN(parsed)) {
+      setPageInput(String(currentPage));
+      return;
+    }
+    const clamped = Math.min(safeTotalPages, Math.max(1, parsed));
+    scrollToPage(clamped, true);
+  }, [pageInput, currentPage, safeTotalPages, scrollToPage]);
+
   return (
     <div
       className={`w-full flex flex-col bg-white dark:bg-[#0A101D] border border-slate-200 dark:border-slate-800/90 rounded-2xl shadow-xl overflow-hidden transition-all duration-300 ${
@@ -257,14 +413,60 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
     >
       {/* Top Header Bar */}
       <div className="flex items-center justify-between px-3.5 sm:px-5 py-2.5 bg-slate-50/95 dark:bg-[#0D1526]/90 border-b border-slate-200 dark:border-slate-800/80 backdrop-blur-sm flex-shrink-0">
-        {/* Left: Clean Title + Page Count + Print Status Badge */}
+        {/* Left: Clean Title + Interactive Page Jump (1 / N) + Print Status Badge */}
         <div className="flex items-center space-x-2 min-w-0">
           <h2 className="text-xs sm:text-sm font-bold text-slate-900 dark:text-white tracking-tight truncate">
             Document Preview
           </h2>
-          <span className="text-[10px] font-mono font-bold px-2 py-0.5 rounded-full bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-300 dark:border-slate-700 shrink-0">
-            {totalPages} {totalPages === 1 ? "Page" : "Pages"}
-          </span>
+
+          {/* Interactive Current / Total Page Navigator (auto-updates on scroll & jumps on edit) */}
+          <div
+            className="inline-flex items-center rounded-lg bg-slate-200/80 dark:bg-slate-800/90 border border-slate-300 dark:border-slate-700 px-1 py-0.5 shrink-0"
+            title="Scroll preview or type a page number and press Enter to jump"
+          >
+            <button
+              type="button"
+              onClick={() => scrollToPage(currentPage - 1, true)}
+              disabled={currentPage <= 1}
+              className="px-1.5 py-0.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white disabled:opacity-35 cursor-pointer disabled:cursor-default"
+              aria-label="Previous label page"
+            >
+              ‹
+            </button>
+            <input
+              ref={pageInputRef}
+              type="text"
+              inputMode="numeric"
+              value={pageInput}
+              onChange={(e) => setPageInput(e.target.value.replace(/[^\d]/g, ""))}
+              onFocus={(e) => e.currentTarget.select()}
+              onBlur={commitPageInput}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  commitPageInput();
+                  pageInputRef.current?.blur();
+                } else if (e.key === "Escape") {
+                  setPageInput(String(currentPage));
+                  pageInputRef.current?.blur();
+                }
+              }}
+              aria-label="Current label page number"
+              className="w-8 sm:w-9 text-center font-mono text-[11px] font-bold bg-white dark:bg-slate-950 text-slate-900 dark:text-white border border-slate-300 dark:border-slate-600 rounded px-1 py-0.2 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+            />
+            <span className="px-1 font-mono text-[11px] font-bold text-slate-600 dark:text-slate-300 select-none">
+              / {safeTotalPages}
+            </span>
+            <button
+              type="button"
+              onClick={() => scrollToPage(currentPage + 1, true)}
+              disabled={currentPage >= safeTotalPages}
+              className="px-1.5 py-0.5 text-[11px] font-bold text-slate-600 dark:text-slate-300 hover:text-slate-950 dark:hover:text-white disabled:opacity-35 cursor-pointer disabled:cursor-default"
+              aria-label="Next label page"
+            >
+              ›
+            </button>
+          </div>
           {isPrinted ? (
             <span className="inline-flex items-center space-x-1 text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-400 border border-emerald-300 dark:border-emerald-500/30 shrink-0">
               <span>✓ Printed</span>
@@ -376,7 +578,7 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
         {focusInfo && (
           <div className="flex items-center justify-between px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/70 border-b border-indigo-200 dark:border-indigo-700/60 text-xs shrink-0">
             <div className="flex items-center space-x-2 min-w-0">
-              <span className="text-indigo-600 dark:text-indigo-300 font-bold shrink-0">📍 Focused Label:</span>
+              <span className="text-indigo-600 dark:text-indigo-300 font-bold shrink-0">Focused:</span>
               <span className="font-mono font-bold text-slate-900 dark:text-white truncate">{focusInfo.label}</span>
               <span className="px-2 py-0.5 rounded bg-indigo-600 text-white font-mono text-[10px] font-bold shrink-0">
                 Page {focusInfo.page}
@@ -422,16 +624,100 @@ export const LabelPreviewer: React.FC<LabelPreviewerProps> = ({
           </div>
         )}
 
-        {/* Embedded PDF Viewer using same-origin Blob URL when ready so Ctrl+P / Print opens Print Dialog cleanly */}
-        <iframe
-          key={`preview-pdf-${pdfBlobUrl ? "blob" : "url"}-${focusNonce}`}
-          ref={iframeRef}
-          id="preview-pdf-frame"
-          src={`${pdfBlobUrl || viewPdfUrl}#page=${Math.max(1, focusPage)}&toolbar=0&navpanes=0&view=FitH&zoom=${fitZoom}`}
-          className="w-full flex-1 border-0 bg-slate-50 dark:bg-[#0e1320]"
-          title={`${result.marketplace || "Shipping"} 4x6 Thermal Labels Preview`}
-        />
-        {/* Hidden 1x1 same-origin print frame fallback for instant native Print Dialog */}
+        {/* Scrollable Multi-Page Thermal Preview (tracks 1/N live & jumps cleanly while Print uses vector Blob PDF) */}
+        <div
+          ref={scrollContainerRef}
+          onScroll={handlePreviewScroll}
+          className="w-full flex-1 overflow-y-auto px-3 sm:px-6 py-4 space-y-5 bg-slate-100 dark:bg-[#0e1320] custom-scrollbar"
+        >
+          {Array.from({ length: safeTotalPages }, (_, idx) => {
+            const pageNum = idx + 1;
+            const meta = outputPageMetaMap.get(pageNum);
+            const widthPt = meta?.widthPt || 288;
+            const heightPt = meta?.heightPt || 432;
+            const isNearViewport = safeTotalPages <= 25 || Math.abs(pageNum - currentPage) <= 10;
+            const isFocused = Boolean(focusInfo && focusInfo.page === pageNum);
+            const basePreviewUrl = getPagePreviewUrl(result.job_id, pageNum);
+            const imgSrc = `${basePreviewUrl}${basePreviewUrl.includes("?") ? "&" : "?"}v=${encodeURIComponent(pdfVersionKey)}`;
+
+            return (
+              <div
+                key={`preview-page-${pageNum}`}
+                ref={(el) => {
+                  pageRefs.current[idx] = el;
+                }}
+                className={`mx-auto w-full max-w-[560px] rounded-xl transition-all ${
+                  isFocused
+                    ? "ring-2 ring-indigo-500 shadow-lg shadow-indigo-500/20"
+                    : "ring-1 ring-slate-300/80 dark:ring-slate-700/80 shadow-md"
+                } bg-white overflow-hidden`}
+              >
+                <div className="flex items-center justify-between px-3 py-1.5 bg-slate-50 dark:bg-slate-900 border-b border-slate-200 dark:border-slate-800 text-[10px] font-mono">
+                  <span className="font-bold text-slate-700 dark:text-slate-200">
+                    Page {pageNum} of {safeTotalPages}
+                  </span>
+                  <div className="flex items-center space-x-2 text-slate-500 dark:text-slate-400 truncate">
+                    {meta?.sku && <span className="truncate max-w-[200px]">{meta.sku}</span>}
+                    {meta?.courier && (
+                      <span className="px-1.5 py-0.2 rounded bg-slate-200/80 dark:bg-slate-800 text-slate-700 dark:text-slate-300 font-semibold">
+                        {meta.courier}
+                      </span>
+                    )}
+                  </div>
+                </div>
+
+                <div
+                  className="relative w-full bg-white flex items-center justify-center"
+                  style={{ aspectRatio: `${widthPt} / ${heightPt}` }}
+                >
+                  {isNearViewport ? (
+                    failedPages[pageNum] ? (
+                      <div className="text-center p-4 space-y-2">
+                        <p className="text-xs font-medium text-slate-500">Preview unavailable for page {pageNum}</p>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setFailedPages((prev) => {
+                              const next = { ...prev };
+                              delete next[pageNum];
+                              return next;
+                            })
+                          }
+                          className="px-2.5 py-1 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                        >
+                          Retry
+                        </button>
+                      </div>
+                    ) : (
+                      <>
+                        {!loadedPages[pageNum] && (
+                          <div className="absolute inset-0 flex items-center justify-center bg-slate-50 animate-pulse">
+                            <span className="text-[11px] font-mono text-slate-400">Rendering page {pageNum}...</span>
+                          </div>
+                        )}
+                        {/* eslint-disable-next-line @next/next/no-img-element */}
+                        <img
+                          src={imgSrc}
+                          alt={`Shipping Label Page ${pageNum}`}
+                          loading={pageNum <= 3 ? "eager" : "lazy"}
+                          onLoad={() => setLoadedPages((prev) => ({ ...prev, [pageNum]: true }))}
+                          onError={() => setFailedPages((prev) => ({ ...prev, [pageNum]: true }))}
+                          className={`w-full h-full object-contain transition-opacity duration-150 ${
+                            loadedPages[pageNum] ? "opacity-100" : "opacity-0"
+                          }`}
+                        />
+                      </>
+                    )
+                  ) : (
+                    <span className="text-[11px] font-mono text-slate-400">Page {pageNum}</span>
+                  )}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        {/* Hidden 1x1 same-origin print frame for crisp 100% vector native Print Dialog */}
         <iframe
           ref={printIframeRef}
           aria-hidden="true"

@@ -70,6 +70,47 @@ export default function HomePage() {
     useState<ProcessingJobResponse | null>(null);
   const [localHistory, setLocalHistory] = useState<LocalProcessingItem[]>([]);
   const [showSearchModal, setShowSearchModal] = useState<boolean>(false);
+  const [previewFocusState, setPreviewFocusState] = useState<{
+    label: string;
+    pages: number[];
+    activeIdx: number;
+    nonce: number;
+  } | null>(null);
+
+  useEffect(() => {
+    setPreviewFocusState(null);
+  }, [processingResult?.job_id]);
+
+  const handleJumpToPdfPages = (targetPages: number[], label: string) => {
+    if (!targetPages || targetPages.length === 0) return;
+    setPreviewFocusState((prev) => {
+      const isSameTarget =
+        prev &&
+        prev.label === label &&
+        prev.pages.length === targetPages.length &&
+        prev.pages[0] === targetPages[0];
+      const nextIdx = isSameTarget ? (prev.activeIdx + 1) % targetPages.length : 0;
+      return {
+        label,
+        pages: targetPages,
+        activeIdx: nextIdx,
+        nonce: (prev?.nonce || 0) + 1,
+      };
+    });
+  };
+
+  const handleStepPreviewFocus = (delta: number) => {
+    setPreviewFocusState((prev) => {
+      if (!prev || prev.pages.length === 0) return prev;
+      const len = prev.pages.length;
+      const nextIdx = (prev.activeIdx + delta + len) % len;
+      return {
+        ...prev,
+        activeIdx: nextIdx,
+        nonce: prev.nonce + 1,
+      };
+    });
+  };
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const generatorRef = useRef<HTMLDivElement>(null);
@@ -480,6 +521,7 @@ export default function HomePage() {
           updatedConfig as unknown as Record<string, unknown>
         );
         setProcessingResult(updated);
+        setPreviewFocusState(null);
         if (typeof window !== "undefined") {
           window.dispatchEvent(new Event("labelflow-stock-updated"));
         }
@@ -611,7 +653,7 @@ export default function HomePage() {
               raw_product_text: item.oldSku,
               chosen_sku: item.newSku,
               matching_keyword: kw,
-              remember_rule: true,
+              remember_rule: false,
               job_id: processingResult.job_id,
             });
           }
@@ -655,7 +697,7 @@ export default function HomePage() {
           raw_product_text: oldSku,
           chosen_sku: newSku,
           matching_keyword: kw,
-          remember_rule: true,
+          remember_rule: false,
           job_id: processingResult.job_id,
         }));
       }
@@ -757,6 +799,8 @@ export default function HomePage() {
                 activeExcludedCouriers={processingConfig.excluded_couriers || []}
                 activeExcludedMarketplaces={processingConfig.excluded_marketplaces || []}
                 smartSkuDetection={Boolean(processingConfig.smart_sku_detection)}
+                pages={processingResult.pages || []}
+                onJumpToPage={handleJumpToPdfPages}
                 onUpdateBatch={handleUpdateBatch}
                 onConfirmSku={handleConfirmSku}
               />
@@ -767,6 +811,21 @@ export default function HomePage() {
               <LabelPreviewer
                 result={processingResult}
                 onReset={handleResetBatch}
+                focusPage={previewFocusState ? previewFocusState.pages[previewFocusState.activeIdx] : 1}
+                focusNonce={previewFocusState?.nonce || 0}
+                focusInfo={
+                  previewFocusState
+                    ? {
+                        label: previewFocusState.label,
+                        page: previewFocusState.pages[previewFocusState.activeIdx],
+                        index: previewFocusState.activeIdx,
+                        total: previewFocusState.pages.length,
+                      }
+                    : null
+                }
+                onPrevFocusPage={() => handleStepPreviewFocus(-1)}
+                onNextFocusPage={() => handleStepPreviewFocus(1)}
+                onClearFocus={() => setPreviewFocusState(null)}
                 onPrintTriggered={(printedJobId) => {
                   setLocalHistory(getLocalProcessingHistory());
                   setProcessingResult((prev) =>

@@ -639,8 +639,8 @@ class PicklistGeneratorService:
                                 if 1 <= val <= 500 and last_fk_item.quantity == 1:
                                     last_fk_item.quantity = val
                             else:
-                                q_tail = re.search(r"(?<!\bof\s)\b(\d{1,3})\s*$", item_line, re.I)
-                                if q_tail and last_fk_item.quantity == 1:
+                                q_tail = re.search(r"(?<!\bof\s)(?<![\-\/])\b(\d{1,3})\s*$", item_line, re.I)
+                                if q_tail and last_fk_item.quantity == 1 and not re.search(r"-\s*\d{1,3}\s*$", item_line):
                                     val = max(1, int(q_tail.group(1)))
                                     if 1 <= val <= 500:
                                         last_fk_item.quantity = val
@@ -728,7 +728,7 @@ class PicklistGeneratorService:
                 pipe_sku, sub_ord = extract_pipe_sku_candidate(ln)
                 if sub_ord and not order_id and (not known_wbl_id or sub_ord != known_wbl_id):
                     order_id = sub_ord
-                if pipe_sku:
+                if pipe_sku and sub_ord:
                     add_candidate(pipe_sku, quantity)
                     break
 

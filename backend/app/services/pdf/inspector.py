@@ -301,13 +301,20 @@ class PDFPageInspector:
         lines: List[Tuple[float, List[Tuple]]],
         max_y: float,
     ) -> Tuple[Optional[str], int]:
-        """Extract exact SKU string & Qty from Flipkart/Shopsy SKU table using column X geometry."""
+        """Extract exact SKU string & Qty from Flipkart/Shopsy SKU table using column X geometry.
+
+        Handles both:
+        - Combined 'SKU ID | Description' cell (centered header, pipe '|' separates SKU ID from Description)
+        - Separate 'SKU ID' and 'Description' columns (without '|')
+        Never pulls wrapped Description words (e.g. 'de Parfum') into SKUs.
+        """
         from app.services.picklist.generator import is_valid_sku_candidate
 
         header_idx: Optional[int] = None
         sku_x0: Optional[float] = None
         desc_x0: Optional[float] = None
         qty_x0: Optional[float] = None
+        header_has_pipe = False
 
         for idx, (mid_y, l_words) in enumerate(lines):
             if mid_y > max_y:
@@ -315,8 +322,12 @@ class PDFPageInspector:
             line_low = " ".join(w[4] for w in l_words).lower()
             if re.search(r"\bsku\s*id\b", line_low) or ("description" in line_low and "qty" in line_low):
                 header_idx = idx
+                header_has_pipe = "|" in line_low
                 for w in l_words:
-                    tok = w[4].strip().lower().rstrip(":.|")
+                    raw_tok = w[4].strip()
+                    if "|" in raw_tok:
+                        header_has_pipe = True
+                    tok = raw_tok.lower().rstrip(":.|")
                     if tok in ("sku", "skuid") and sku_x0 is None:
                         sku_x0 = w[0]
                     elif tok == "description" and desc_x0 is None:
@@ -328,11 +339,24 @@ class PDFPageInspector:
         if header_idx is None:
             return None, 1
 
-        col_left = max(0.0, (sku_x0 - 14.0) if sku_x0 is not None else 0.0)
-        col_right = (desc_x0 - 3.0) if desc_x0 is not None else ((qty_x0 - 20.0) if qty_x0 is not None else 999.0)
+        # Look ahead at the first data row to check if '|' separates SKU ID and Description
+        row_has_pipe = False
+        for _, peek_words in lines[header_idx + 1 : header_idx + 4]:
+            if any("|" in w[4] for w in peek_words):
+                row_has_pipe = True
+                break
+
+        is_combined_pipe_cell = header_has_pipe or row_has_pipe
+        # Always allow full left edge of SKU column so centered headers never clip left-aligned SKUs
+        col_left = 0.0
+        if is_combined_pipe_cell:
+            col_right = (qty_x0 - 15.0) if qty_x0 is not None else 999.0
+        else:
+            col_right = (desc_x0 - 3.0) if desc_x0 is not None else ((qty_x0 - 20.0) if qty_x0 is not None else 999.0)
 
         sku_tokens: List[str] = []
         detected_qty = 1
+        pipe_closed_sku = False
         for mid_y, l_words in lines[header_idx + 1 : header_idx + 10]:
             if mid_y > max_y:
                 break
@@ -343,23 +367,6 @@ class PDFPageInspector:
             if row_text.startswith("OD") or row_text.startswith("FMP"):
                 break
 
-            row_sku_words = []
-            for w in l_words:
-                tok = w[4].strip()
-                if not tok or tok == "|":
-                    continue
-                if w[0] >= col_left and w[0] < col_right:
-                    # Skip pure serial column value like "1" or "1." before the SKU
-                    if not row_sku_words and not sku_tokens and re.fullmatch(r"\d{1,2}\.?", tok):
-                        continue
-                    row_sku_words.append(tok)
-
-            if row_sku_words:
-                # Stop before serial row 2 if multi-item table appears without a separate boundary
-                if sku_tokens and re.fullmatch(r"\d{1,2}\.?", row_sku_words[0]):
-                    break
-                sku_tokens.extend(row_sku_words)
-
             if qty_x0 is not None and detected_qty == 1:
                 for w in l_words:
                     if w[0] >= qty_x0 - 15.0 and w[4].strip().isdigit():
@@ -367,6 +374,40 @@ class PDFPageInspector:
                         if 1 <= val <= 500:
                             detected_qty = val
                             break
+
+            if pipe_closed_sku:
+                # Wrapped description continuation line (e.g. 'Mirage Eau de Parfum - 40') after SKU | Desc line
+                continue
+
+            row_sku_words = []
+            for w in sorted(l_words, key=lambda x: x[0]):
+                tok = w[4].strip()
+                if not tok:
+                    continue
+                if w[0] < col_left or w[0] >= col_right:
+                    continue
+                if tok == "|":
+                    pipe_closed_sku = True
+                    break
+                if "|" in tok:
+                    left_part = tok.split("|", 1)[0].strip()
+                    if left_part and not (not row_sku_words and not sku_tokens and re.fullmatch(r"\d{1,2}\.?", left_part)):
+                        row_sku_words.append(left_part)
+                    pipe_closed_sku = True
+                    break
+                # Skip pure serial column value like "1" or "1." before the SKU
+                if not row_sku_words and not sku_tokens and re.fullmatch(r"\d{1,2}\.?", tok):
+                    continue
+                row_sku_words.append(tok)
+
+            if row_sku_words:
+                # Stop before serial row 2 if multi-item table appears without a separate boundary
+                if sku_tokens and re.fullmatch(r"\d{1,2}\.?", row_sku_words[0]):
+                    break
+                # In split-column layout without pipes, stop before a multi-word wrapped description line once SKU is captured
+                if sku_tokens and not is_combined_pipe_cell and desc_x0 is not None and any(w[0] >= desc_x0 - 3.0 for w in l_words):
+                    break
+                sku_tokens.extend(row_sku_words)
 
         extracted = " ".join(sku_tokens).strip().strip(":,-#/|.")
         if extracted and is_valid_sku_candidate(extracted):

@@ -173,6 +173,40 @@ def _merge_str_lists_ci(*lists: List[str]) -> List[str]:
     return [seen[k] for k in order]
 
 
+def _collect_inventory_updates_from_duplicates(
+    keeper: Dict[str, Any],
+    duplicates: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    """Carry over stock tracking and aggregate deduction counters when collapsing duplicate SKU docs."""
+    inv_updates: Dict[str, Any] = {}
+    keeper_tracked = bool(keeper.get("track_stock"))
+    total_ded_units = int(keeper.get("total_deducted_units") or 0)
+    total_ded_orders = int(keeper.get("total_deducted_orders") or 0)
+
+    for dup in duplicates:
+        total_ded_units += int(dup.get("total_deducted_units") or 0)
+        total_ded_orders += int(dup.get("total_deducted_orders") or 0)
+        if not keeper_tracked and dup.get("track_stock"):
+            keeper_tracked = True
+            inv_updates["track_stock"] = True
+            if dup.get("stock_qty") is not None:
+                inv_updates["stock_qty"] = int(dup.get("stock_qty") or 0)
+            if dup.get("low_stock_threshold") is not None:
+                inv_updates["low_stock_threshold"] = int(dup.get("low_stock_threshold") or 10)
+            if dup.get("unit"):
+                inv_updates["unit"] = dup.get("unit")
+            if dup.get("notes") and not keeper.get("notes"):
+                inv_updates["notes"] = dup.get("notes")
+            if dup.get("last_stock_update_at"):
+                inv_updates["last_stock_update_at"] = dup.get("last_stock_update_at")
+
+    if total_ded_units > 0:
+        inv_updates["total_deducted_units"] = total_ded_units
+    if total_ded_orders > 0:
+        inv_updates["total_deducted_orders"] = total_ded_orders
+    return inv_updates
+
+
 async def merge_duplicate_user_skus(
     db: Any,
     user_id: str,
@@ -204,9 +238,10 @@ async def merge_duplicate_user_skus(
         if len(group) < 2:
             continue
 
-        # Sort so the richest/active SKU is chosen as primary keeper
+        # Sort so the richest/tracked/active SKU is chosen as primary keeper
         group.sort(
             key=lambda x: (
+                1 if x.get("track_stock") else 0,
                 len(x.get("keywords") or []),
                 1 if x.get("is_active", True) else 0,
                 1 if str(x.get("user_id")) == str(user_id) else 0,
@@ -217,7 +252,7 @@ async def merge_duplicate_user_skus(
         keeper = group[0]
         duplicates = group[1:]
 
-        # Merge keywords and aliases cleanly across all duplicate entries
+        # Merge keywords, aliases, and inventory tracking cleanly across all duplicate entries
         all_kw_lists = [keeper.get("keywords") or []]
         all_alias_lists = [keeper.get("aliases") or []]
         merged_active = bool(keeper.get("is_active", True))
@@ -233,6 +268,7 @@ async def merge_duplicate_user_skus(
                 merged_active = True
             max_prio = max(max_prio, int(dup.get("priority", 0) or 0))
 
+        inv_updates = _collect_inventory_updates_from_duplicates(keeper, duplicates)
         merged_keywords = _merge_str_lists_ci(*all_kw_lists)
         merged_aliases = _merge_str_lists_ci(*all_alias_lists)
 
@@ -261,6 +297,7 @@ async def merge_duplicate_user_skus(
                         "is_active": merged_active,
                         "priority": max_prio,
                         "updated_at": now,
+                        **inv_updates,
                     }
                 },
             )
@@ -491,17 +528,45 @@ async def list_skus(
             detail="SKU database query timed out. Please retry.",
         )
 
-    items: List[UserSKUResponse] = []
-    seen_codes = set()
-    raw_matched_count = 0
-    for doc in docs:
-        code = re.sub(r"\s+", " ", (doc.get("sku_code") or "").strip()).upper()
-        if not code or code in EXCLUDED_LEGACY_SKU_CODES_SET:
-            continue
-        raw_matched_count += 1
-        if code not in seen_codes:
-            seen_codes.add(code)
-            items.append(_doc_to_sku_response(doc))
+    def _extract_unique_items(raw_docs: List[dict]) -> Tuple[List[UserSKUResponse], int]:
+        out: List[UserSKUResponse] = []
+        seen: Set[str] = set()
+        raw_cnt = 0
+        for d in raw_docs:
+            c = re.sub(r"\s+", " ", (d.get("sku_code") or "").strip()).upper()
+            if not c or c in EXCLUDED_LEGACY_SKU_CODES_SET:
+                continue
+            raw_cnt += 1
+            if c not in seen:
+                seen.add(c)
+                out.append(_doc_to_sku_response(d))
+        return out, raw_cnt
+
+    items, raw_matched_count = _extract_unique_items(docs)
+
+    # Self-heal hidden duplicate DB documents when spotted and refresh page items so IDs stay exact
+    if raw_matched_count > len(items) and not dedupe:
+        try:
+            merged_cnt = await merge_duplicate_user_skus(db, user_id, user_email)
+            if merged_cnt > 0:
+                refreshed = await asyncio.wait_for(
+                    db.user_skus.find(query)
+                    .sort([("priority", -1), ("updated_at", -1)])
+                    .skip(skip)
+                    .limit(size + 1)
+                    .to_list(length=size + 1),
+                    timeout=8.0,
+                )
+                has_more = len(refreshed) > size
+                docs = refreshed[:size] if has_more else refreshed
+                items, raw_matched_count = _extract_unique_items(docs)
+                total = (
+                    await asyncio.wait_for(db.user_skus.count_documents(query), timeout=8.0)
+                    if (has_more or page > 1)
+                    else len(docs)
+                )
+        except Exception as e_merge:
+            logger.debug("Background self-heal merge skipped: %s", str(e_merge))
 
     # Keep badge total aligned with the deduplicated SKU list
     if page == 1 and not has_more:
@@ -914,21 +979,56 @@ async def update_sku(
     if not existing:
         raise HTTPException(status_code=404, detail="SKU not found in your database.")
 
+    existing_code = re.sub(r"\s+", " ", (existing.get("sku_code") or "").strip())
+    target_code = (
+        re.sub(r"\s+", " ", payload.sku_code.strip())
+        if payload.sku_code is not None
+        else existing_code
+    )
+    if not target_code:
+        raise HTTPException(status_code=400, detail="SKU name cannot be empty.")
+
     update_fields: dict = {}
-    if payload.sku_code is not None:
-        sku_clean = re.sub(r"\s+", " ", payload.sku_code.strip())
-        # Check conflict if renaming (or matching any other existing SKU doc)
-        conflict = await db.user_skus.find_one({
+
+    # Clean up any hidden duplicate records for THIS same SKU across linked accounts
+    # so editing an existing SKU (e.g., saving 'GREEN' as 'GREEN') never collides with a ghost duplicate.
+    if existing_code:
+        self_dups = await db.user_skus.find({
             "$or": user_clauses,
             "_id": {"$ne": existing["_id"]},
-            "sku_code": {"$regex": f"^\\s*{re.escape(sku_clean)}\\s*$", "$options": "i"},
-        })
-        if conflict:
-            raise HTTPException(
-                status_code=status.HTTP_409_CONFLICT,
-                detail=f"SKU '{sku_clean}' already exists (as '{conflict.get('sku_code', sku_clean)}')! Two SKUs cannot have the same name.",
-            )
-        update_fields["sku_code"] = sku_clean
+            "sku_code": {"$regex": f"^\\s*{re.escape(existing_code)}\\s*$", "$options": "i"},
+        }).to_list(length=100)
+        if self_dups:
+            dup_ids = [d["_id"] for d in self_dups if d.get("_id") is not None]
+            if payload.aliases is None:
+                update_fields["aliases"] = _merge_str_lists_ci(
+                    existing.get("aliases") or [],
+                    *[d.get("aliases") or [] for d in self_dups],
+                )
+            update_fields.update(_collect_inventory_updates_from_duplicates(existing, self_dups))
+            if dup_ids:
+                await db.user_skus.delete_many({"_id": {"$in": dup_ids}})
+                logger.info(
+                    "Collapsed %d hidden duplicate record(s) while updating SKU '%s' (_id=%s)",
+                    len(dup_ids),
+                    existing_code,
+                    str(existing["_id"]),
+                )
+
+    is_renaming = target_code.upper() != existing_code.upper()
+    if payload.sku_code is not None:
+        if is_renaming:
+            conflict = await db.user_skus.find_one({
+                "$or": user_clauses,
+                "_id": {"$ne": existing["_id"]},
+                "sku_code": {"$regex": f"^\\s*{re.escape(target_code)}\\s*$", "$options": "i"},
+            })
+            if conflict:
+                raise HTTPException(
+                    status_code=status.HTTP_409_CONFLICT,
+                    detail=f"SKU '{target_code}' already exists (as '{conflict.get('sku_code', target_code)}')! Two SKUs cannot have the same name.",
+                )
+        update_fields["sku_code"] = target_code
 
     if payload.product_name is not None:
         update_fields["product_name"] = payload.product_name.strip()
@@ -966,6 +1066,37 @@ async def update_sku(
 
     await db.user_skus.update_one({"_id": existing["_id"]}, {"$set": update_fields})
     updated_doc = await db.user_skus.find_one({"_id": existing["_id"]})
+
+    # Clean up any legacy sku_decisions for this SKU that no longer belong to its active keywords/aliases
+    if updated_doc and hasattr(db, "sku_decisions"):
+        try:
+            from app.services.sku_intelligence.engine import normalize_text
+            allowed_norms = {
+                normalize_text(v)
+                for v in [
+                    updated_doc.get("sku_code") or "",
+                    updated_doc.get("product_name") or "",
+                    *(updated_doc.get("keywords") or []),
+                    *(updated_doc.get("aliases") or []),
+                ]
+                if isinstance(v, str) and normalize_text(v)
+            }
+            cleanup_codes = [c for c in {existing_code, updated_doc.get("sku_code") or ""} if c]
+            if cleanup_codes:
+                code_regexes = [
+                    {"chosen_sku": {"$regex": f"^\\s*{re.escape(c)}\\s*$", "$options": "i"}}
+                    for c in cleanup_codes
+                ]
+                await db.sku_decisions.delete_many({
+                    "$and": [
+                        {"$or": user_clauses},
+                        {"$or": code_regexes},
+                        {"normalized_product_text": {"$nin": list(allowed_norms)}},
+                    ]
+                })
+        except Exception as dec_err:
+            logger.warning("Cleanup notice for sku_decisions on update_sku: %s", str(dec_err))
+
     return _doc_to_sku_response(updated_doc)
 
 
@@ -986,9 +1117,31 @@ async def delete_sku(
     user_email = current_user.get("email")
     user_clauses = await _resolve_linked_user_clauses(db, user_id, user_email)
 
-    res = await db.user_skus.delete_one({**_sku_id_filter(sku_id), "$or": user_clauses})
+    existing = await db.user_skus.find_one({**_sku_id_filter(sku_id), "$or": user_clauses})
+    if not existing:
+        raise HTTPException(status_code=404, detail="SKU not found or already deleted.")
+
+    sku_code_clean = re.sub(r"\s+", " ", (existing.get("sku_code") or "").strip())
+    if sku_code_clean:
+        res = await db.user_skus.delete_many({
+            "$or": user_clauses,
+            "sku_code": {"$regex": f"^\\s*{re.escape(sku_code_clean)}\\s*$", "$options": "i"},
+        })
+    else:
+        res = await db.user_skus.delete_one({"_id": existing["_id"]})
+
     if res.deleted_count == 0:
         raise HTTPException(status_code=404, detail="SKU not found or already deleted.")
+
+    # Also remove any legacy sku_decisions mapped to this deleted SKU so it never comes back on re-crop
+    if sku_code_clean and hasattr(db, "sku_decisions"):
+        try:
+            await db.sku_decisions.delete_many({
+                "$or": user_clauses,
+                "chosen_sku": {"$regex": f"^\\s*{re.escape(sku_code_clean)}\\s*$", "$options": "i"},
+            })
+        except Exception as dec_err:
+            logger.warning("Cleanup notice for sku_decisions on delete_sku: %s", str(dec_err))
 
     return {"message": "SKU deleted successfully.", "sku_id": sku_id}
 

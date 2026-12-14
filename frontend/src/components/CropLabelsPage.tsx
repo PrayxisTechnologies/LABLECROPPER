@@ -572,6 +572,7 @@ export default function CropLabelsPage({
           updatedConfig as unknown as Record<string, unknown>
         );
         setProcessingResult(updated);
+        setPreviewFocusState(null);
         if (typeof window !== "undefined") {
           window.dispatchEvent(new Event("labelflow-stock-updated"));
         }
@@ -704,7 +705,7 @@ export default function CropLabelsPage({
               raw_product_text: item.oldSku,
               chosen_sku: item.newSku,
               matching_keyword: kw,
-              remember_rule: true,
+              remember_rule: false,
               job_id: processingResult.job_id,
             });
           }
@@ -739,7 +740,7 @@ export default function CropLabelsPage({
           raw_product_text: oldSku,
           chosen_sku: newSku,
           matching_keyword: kw,
-          remember_rule: true,
+          remember_rule: false,
           job_id: processingResult.job_id,
         }));
       }
@@ -833,6 +834,7 @@ export default function CropLabelsPage({
                   total_pages: processingResult.total_input_pages,
                   total_labels: processingResult.total_labels_generated,
                   courier_breakdown: processingResult.courier_breakdown,
+                  marketplace_breakdown: processingResult.marketplace_breakdown || [],
                   main_skus: processingResult.main_skus || [],
                   all_skus: processingResult.all_skus || [],
                 }}
@@ -841,6 +843,7 @@ export default function CropLabelsPage({
                 activeExcludedMainSkus={processingConfig.excluded_main_skus || []}
                 activeExcludedSkus={processingConfig.excluded_skus || []}
                 activeExcludedCouriers={processingConfig.excluded_couriers || []}
+                activeExcludedMarketplaces={processingConfig.excluded_marketplaces || []}
                 smartSkuDetection={Boolean(processingConfig.smart_sku_detection)}
                 pages={processingResult.pages || []}
                 onJumpToPage={handleJumpToPdfPages}

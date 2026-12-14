@@ -792,8 +792,10 @@ class PDFBatchProcessor:
             excluded_order_set = {str(s).strip().upper() for s in (config.excluded_order_ids or []) if str(s).strip()}
             excluded_mp_set = {s.strip().upper() for s in (config.excluded_marketplaces or []) if s.strip()}
 
+            unknown_group_aliases = {"UNKNOWN", "UNKNOWN SKUS", "OTHER", "OTHER SKU", "UNMATCHED"}
             active_labels: List[Dict[str, Any]] = []
             for lbl in candidate_labels:
+                lbl["output_page_index"] = None
                 lbl_mp = (lbl.get("marketplace") or "Meesho").strip().upper()
                 if lbl_mp in excluded_mp_set:
                     continue
@@ -811,7 +813,7 @@ class PDFBatchProcessor:
                 if sku_items:
                     primary_sku = getattr(sku_items[0], "sku", str(sku_items[0])).strip()
                     parent_desc = getattr(sku_items[0], "description", None)
-                    if parent_desc and str(parent_desc).strip() and str(parent_desc).strip().upper() not in ("UNMATCHED", "UNKNOWN", "UNKNOWN SKUS", "OTHER SKU", "OTHER"):
+                    if parent_desc and str(parent_desc).strip() and str(parent_desc).strip().upper() not in unknown_group_aliases:
                         main_sku = str(parent_desc).strip().upper()
                     else:
                         clean_main_key = primary_sku.strip().upper()
@@ -829,11 +831,24 @@ class PDFBatchProcessor:
                     lbl["main_sku"] = main_sku
                     if main_sku in excluded_main_set:
                         continue
+                    if main_sku in unknown_group_aliases and (excluded_main_set & unknown_group_aliases):
+                        continue
                     if any(getattr(si, "sku", str(si)).strip().upper() in excluded_sku_set for si in sku_items):
                         continue
                 else:
                     lbl["main_sku"] = "UNMATCHED"
-                    if "UNMATCHED" in excluded_main_set or "UNMATCHED" in excluded_sku_set:
+                    if excluded_main_set & unknown_group_aliases:
+                        continue
+                    ord_ref = (lbl.get("order_id") or "").strip()
+                    pno_num = int(lbl.get("pno", 0)) + 1
+                    unmatched_aliases = {
+                        "UNMATCHED",
+                        "SKU NOT DETECTED ON LABEL",
+                        f"LABEL PAGE {pno_num} (SKU NOT FOUND)",
+                    }
+                    if ord_ref:
+                        unmatched_aliases.add(f"ORDER {ord_ref.upper()} (SKU NOT FOUND)")
+                    if excluded_sku_set & unmatched_aliases:
                         continue
 
                 active_labels.append(lbl)
@@ -926,6 +941,11 @@ class PDFBatchProcessor:
 
             courier_counts: Dict[str, int] = {}
             mp_counts: Dict[str, int] = {}
+            for label in candidate_labels:
+                c_name = label.get("courier_partner") or "Unassigned"
+                courier_counts.setdefault(c_name, 0)
+                m_name = (label.get("marketplace") or "Meesho").capitalize()
+                mp_counts.setdefault(m_name, 0)
             for label in sorted_labels:
                 c_name = label.get("courier_partner") or "Unassigned"
                 courier_counts[c_name] = courier_counts.get(c_name, 0) + 1
@@ -1228,30 +1248,7 @@ class PDFBatchProcessor:
                         except Exception as e_bdup:
                             logger.warning("Duplicate index bulk_write notice: %s", str(e_bdup))
 
-                # Bulk update user_skus keywords
-                from app.api.v1.endpoints.skus import _get_user_clauses
-                user_clauses = _get_user_clauses(user_id)
-                now_utc = datetime.now(timezone.utc)
-                sku_ops = []
-                for m in main_skus:
-                    m_code = (getattr(m, "main_sku", None) or (m.get("main_sku") if isinstance(m, dict) else "")).strip()
-                    if m_code and m_code.upper() not in ("UNMATCHED", "UNKNOWN", "OTHER", "OTHER SKU"):
-                        sub_skus_list = getattr(m, "sub_skus", []) or (m.get("sub_skus", []) if isinstance(m, dict) else [])
-                        sub_kws = [
-                            (getattr(s, "sku", None) or (s.get("sku") if isinstance(s, dict) else str(s))).strip()
-                            for s in sub_skus_list
-                            if (getattr(s, "sku", None) or (s.get("sku") if isinstance(s, dict) else str(s))).strip().upper() != "UNMATCHED"
-                        ]
-                        all_kws = list(dict.fromkeys(sub_kws))
-                        if all_kws:
-                            filt = {"$or": user_clauses, "sku_code": {"$regex": f"^\\s*{re.escape(m_code)}\\s*$", "$options": "i"}}
-                            upd = {"$addToSet": {"keywords": {"$each": all_kws}}, "$set": {"updated_at": now_utc}}
-                            if UpdateOne is not None and hasattr(db.user_skus, "bulk_write"):
-                                sku_ops.append(UpdateOne(filt, upd))
-                            else:
-                                await db.user_skus.update_one(filt, upd)
-                if sku_ops:
-                    await db.user_skus.bulk_write(sku_ops, ordered=False)
+                # Note: Personal SKU database (db.user_skus) is strictly user-controlled and never auto-mutated during batch processing.
         except Exception as e_db:
             logger.warning("Background DB persistence notice for job %s: %s", job_id, str(e_db))
 

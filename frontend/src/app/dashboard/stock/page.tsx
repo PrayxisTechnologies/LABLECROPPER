@@ -32,7 +32,6 @@ export default function StockManagementPage() {
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [loading, setLoading] = useState<boolean>(true);
-  const [savingId, setSavingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
   const hasLoadedOnceRef = useRef<boolean>(false);
@@ -47,8 +46,10 @@ export default function StockManagementPage() {
   const [newNotes, setNewNotes] = useState<string>("");
   const [isSubmittingAdd, setIsSubmittingAdd] = useState<boolean>(false);
 
-  // Edit / Set Stock Modal state
+  // Edit / Update Stock Modal state
   const [editingItem, setEditingItem] = useState<InventoryItem | null>(null);
+  const [editMode, setEditMode] = useState<"add" | "set">("add");
+  const [editAddQty, setEditAddQty] = useState<string>("");
   const [editQty, setEditQty] = useState<string>("0");
   const [editThreshold, setEditThreshold] = useState<string>("10");
   const [editUnit, setEditUnit] = useState<string>("pcs");
@@ -60,13 +61,6 @@ export default function StockManagementPage() {
     if (typeof window !== "undefined") {
       window.dispatchEvent(new Event("labelflow-stock-updated"));
     }
-  };
-
-  const computeItemStatus = (qty: number, threshold: number, track: boolean): InventoryItem["status"] => {
-    if (!track) return "untracked";
-    if (qty <= 0) return "out_of_stock";
-    if (qty <= threshold) return "low_stock";
-    return "healthy";
   };
 
   const applySummaryDelta = (prev: InventorySummaryMetrics, oldItem: InventoryItem, newItem: InventoryItem): InventorySummaryMetrics => {
@@ -125,49 +119,15 @@ export default function StockManagementPage() {
     toastTimerRef.current = setTimeout(() => setSuccessMsg(null), 3500);
   };
 
-  const handleQuickRestock = async (item: InventoryItem, delta: number) => {
-    setSavingId(item.id);
-    setErrorMsg(null);
-
-    const prevQty = Number(item.stock_qty ?? 0);
-    const nextQty = Math.max(0, prevQty + delta);
-    const optimisticItem: InventoryItem = {
-      ...item,
-      track_stock: true,
-      stock_qty: nextQty,
-      status: computeItemStatus(nextQty, item.low_stock_threshold ?? 10, true),
-    };
-
-    // Instant in-place UI update (zero full-table loading flash)
-    setItems((prev) => prev.map((row) => (row.id === item.id ? optimisticItem : row)));
-    setSummary((prev) => applySummaryDelta(prev, item, optimisticItem));
-
-    try {
-      const updated = await apiUpdateInventoryItem(item.id, {
-        restock_delta: delta,
-        track_stock: true,
-        notes: `Quick restock +${delta} ${item.unit || "pcs"}`,
-      });
-      setItems((prev) => prev.map((row) => (row.id === item.id ? updated : row)));
-      void loadData(true);
-      notifyBannerRefresh();
-      showToast(`${item.sku_code}: +${delta} ${item.unit || "pcs"} added (Now ${updated.stock_qty} ${updated.unit || "pcs"})`);
-    } catch (err: unknown) {
-      // Roll back optimistic state on error
-      setItems((prev) => prev.map((row) => (row.id === item.id ? item : row)));
-      setSummary((prev) => applySummaryDelta(prev, optimisticItem, item));
-      setErrorMsg(err instanceof Error ? err.message : "Failed to restock.");
-    } finally {
-      setSavingId(null);
-    }
-  };
-
   const handleOpenEdit = (item: InventoryItem) => {
+    const isAlreadyTracked = Boolean(item.track_stock && item.stock_qty !== null);
     setEditingItem(item);
+    setEditMode(isAlreadyTracked ? "add" : "set");
+    setEditAddQty("");
     setEditQty(String(item.stock_qty ?? 0));
     setEditThreshold(String(item.low_stock_threshold ?? 10));
     setEditUnit(item.unit || "pcs");
-    setEditNotes(item.notes || "");
+    setEditNotes("");
     setEditTrackStock(true);
   };
 
@@ -178,23 +138,47 @@ export default function StockManagementPage() {
     setIsSavingEdit(true);
     setErrorMsg(null);
     try {
-      const parsedQty = Math.max(0, parseInt(editQty || "0", 10) || 0);
       const parsedThresh = Math.max(0, parseInt(editThreshold || "10", 10) || 0);
+      const cleanUnit = editUnit.trim() || "pcs";
+      const parsedDelta = Math.max(0, parseInt(editAddQty || "0", 10) || 0);
+      const parsedExact = Math.max(0, parseInt(editQty || "0", 10) || 0);
+      const currentQty = Number(editingItem.stock_qty ?? 0);
+      const predictedQty = editMode === "add" ? currentQty + parsedDelta : parsedExact;
 
-      const updated = await apiUpdateInventoryItem(editingItem.id, {
-        stock_qty: parsedQty,
+      const payload: {
+        stock_qty?: number;
+        restock_delta?: number;
+        low_stock_threshold: number;
+        track_stock: boolean;
+        unit: string;
+        notes?: string;
+      } = {
         low_stock_threshold: parsedThresh,
         track_stock: editTrackStock,
-        unit: editUnit.trim() || "pcs",
-        notes: editNotes.trim() || undefined,
-      });
+        unit: cleanUnit,
+        notes: editNotes.trim() || (editMode === "add" && parsedDelta > 0 ? `Added +${parsedDelta} ${cleanUnit}` : undefined),
+      };
+
+      if (editMode === "add") {
+        if (parsedDelta > 0) {
+          payload.restock_delta = parsedDelta;
+        }
+      } else {
+        payload.stock_qty = parsedExact;
+      }
+
+      const updated = await apiUpdateInventoryItem(editingItem.id, payload);
 
       setItems((prev) => prev.map((row) => (row.id === editingItem.id ? updated : row)));
       setSummary((prev) => applySummaryDelta(prev, editingItem, updated));
       setEditingItem(null);
       void loadData(true);
       notifyBannerRefresh();
-      showToast(`${editingItem.sku_code} stock updated (${parsedQty} ${editUnit}).`);
+      showToast(
+        editMode === "add" && parsedDelta > 0
+          ? `${editingItem.sku_code}: +${parsedDelta} ${cleanUnit} added (New Stock: ${updated.stock_qty ?? predictedQty} ${cleanUnit}).`
+          : `${editingItem.sku_code} stock updated (${updated.stock_qty ?? predictedQty} ${cleanUnit}).`
+      );
     } catch (err: unknown) {
       setErrorMsg(err instanceof Error ? err.message : "Failed to update SKU stock.");
     } finally {
@@ -427,7 +411,7 @@ export default function StockManagementPage() {
                     <th className="py-3 px-4">Available Stock</th>
                     <th className="py-3 px-4">Alert Threshold</th>
                     <th className="py-3 px-4">Orders / Units Used</th>
-                    <th className="py-3 px-4 text-right">Quick Update &amp; Actions</th>
+                    <th className="py-3 px-4 text-right">Actions</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-navy-800/80 text-xs">
@@ -476,31 +460,13 @@ export default function StockManagementPage() {
                       </td>
 
                       <td className="py-3.5 px-4 text-right">
-                        <div className="inline-flex items-center space-x-1.5">
-                          <button
-                            type="button"
-                            disabled={savingId === item.id}
-                            onClick={() => handleQuickRestock(item, 10)}
-                            className="px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-bold text-[11px] hover:bg-emerald-100 cursor-pointer disabled:opacity-50"
-                          >
-                            +10
-                          </button>
-                          <button
-                            type="button"
-                            disabled={savingId === item.id}
-                            onClick={() => handleQuickRestock(item, 50)}
-                            className="px-2 py-1 rounded-lg bg-emerald-50 dark:bg-emerald-500/15 border border-emerald-200 dark:border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-bold text-[11px] hover:bg-emerald-100 cursor-pointer disabled:opacity-50"
-                          >
-                            +50
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => handleOpenEdit(item)}
-                            className="px-3 py-1 rounded-lg bg-cyan-50 dark:bg-cyan-neon/15 border border-cyan-300 dark:border-cyan-neon/30 text-cyan-700 dark:text-cyan-neon font-bold text-[11px] hover:bg-cyan-100 cursor-pointer"
-                          >
-                            {item.track_stock ? "Update Stock" : "Set Stock"}
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleOpenEdit(item)}
+                          className="px-3.5 py-1.5 rounded-lg bg-cyan-50 dark:bg-cyan-neon/15 border border-cyan-300 dark:border-cyan-neon/30 text-cyan-700 dark:text-cyan-neon font-bold text-[11px] hover:bg-cyan-100 dark:hover:bg-cyan-neon/25 cursor-pointer transition-colors"
+                        >
+                          {item.track_stock ? "Update Stock" : "Set Stock"}
+                        </button>
                       </td>
                     </tr>
                   ))}
@@ -702,17 +668,76 @@ export default function StockManagementPage() {
               </button>
             </div>
 
+            {/* Mode Switcher: Add Stock vs Set Exact Stock */}
+            <div className="grid grid-cols-2 gap-2 p-1 rounded-xl bg-slate-100 dark:bg-navy-950 border border-slate-200 dark:border-navy-800">
+              <button
+                type="button"
+                onClick={() => setEditMode("add")}
+                className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  editMode === "add"
+                    ? "bg-emerald-500 text-white shadow-sm"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                }`}
+              >
+                + Add Stock
+              </button>
+              <button
+                type="button"
+                onClick={() => setEditMode("set")}
+                className={`py-2 px-3 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                  editMode === "set"
+                    ? "bg-cyan-500 text-white dark:text-navy-950 shadow-sm"
+                    : "text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white"
+                }`}
+              >
+                Set Exact Stock
+              </button>
+            </div>
+
+            {editMode === "add" && (
+              <div className="px-3.5 py-2.5 rounded-xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-500/30 flex items-center justify-between text-xs">
+                <span className="text-slate-600 dark:text-slate-300">
+                  Available: <strong className="font-mono text-slate-900 dark:text-white">{editingItem.stock_qty ?? 0} {editUnit || "pcs"}</strong>
+                </span>
+                <span className="font-mono font-bold text-emerald-700 dark:text-emerald-300">
+                  New Total: {(editingItem.stock_qty ?? 0) + (Math.max(0, parseInt(editAddQty || "0", 10) || 0))} {editUnit || "pcs"}
+                </span>
+              </div>
+            )}
+
             <div className="grid grid-cols-3 gap-3 text-xs">
               <div>
-                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">Current Stock *</label>
-                <input
-                  type="number"
-                  min={0}
-                  required
-                  value={editQty}
-                  onChange={(e) => setEditQty(e.target.value)}
-                  className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-navy-950 border border-slate-300 dark:border-navy-700 font-mono font-bold text-base"
-                />
+                {editMode === "add" ? (
+                  <>
+                    <label className="font-bold text-emerald-700 dark:text-emerald-300 block mb-1">
+                      Add Quantity
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      autoFocus
+                      placeholder="e.g. 25"
+                      value={editAddQty}
+                      onChange={(e) => setEditAddQty(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-navy-950 border border-emerald-400 dark:border-emerald-500/60 font-mono font-bold text-base focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                    />
+                  </>
+                ) : (
+                  <>
+                    <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                      Total Stock *
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      required
+                      autoFocus
+                      value={editQty}
+                      onChange={(e) => setEditQty(e.target.value)}
+                      className="w-full px-3 py-2 rounded-xl bg-slate-50 dark:bg-navy-950 border border-slate-300 dark:border-navy-700 font-mono font-bold text-base"
+                    />
+                  </>
+                )}
               </div>
               <div>
                 <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">Low Alert At</label>

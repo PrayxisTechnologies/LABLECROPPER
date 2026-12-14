@@ -53,12 +53,15 @@ class SKUIntelligenceEngine:
                 self.canonical_map[code.upper()] = code
 
         # 2. Decisions map: normalized_product_text -> chosen_sku
+        # Only allow decisions whose chosen_sku still exists in the user's active Personal SKU Database
+        # so unsaved splits or deleted SKUs can NEVER resurrect as ghost groups on future crops.
         self.decisions_map: Dict[str, str] = {}
+        active_codes_upper = set(self.canonical_map.keys())
         for d in self.user_decisions:
             norm = d.get("normalized_product_text", "").strip()
             chosen = d.get("chosen_sku", "").strip()
-            if norm and chosen:
-                self.decisions_map[norm] = chosen
+            if norm and chosen and chosen.upper() in active_codes_upper:
+                self.decisions_map[norm] = self.canonical_map[chosen.upper()]
 
         # 3. Build unified indexed phrases list: (norm_phrase, sku_code, is_canonical, priority)
         # All saved phrases (SKU codes, keywords, aliases) are indexed and sorted so that longer,
